@@ -7,8 +7,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
-#include <vector>
 
 namespace asyncshader::nvapi_drs
 {
@@ -40,28 +38,32 @@ namespace asyncshader::nvapi_drs
         std::uint64_t destroyDeferred = 0;
         std::uint64_t mutations = 0;
         std::uint64_t openRefs = 0;
-        std::size_t pooledIdle = 0;
         bool active = false;
         bool hasSharedSession = false;
         bool pinnedNvapi = false;
     };
 
-    // Bounded freelist of exclusively-held, already-loaded read-only NvDRSSessionHandles.
+    // Shared, ref-counted read-only NvDRSSessionHandle pool for startup.
     //
-    // Why a freelist instead of a single slot:
-    // - Long-lived callers (e.g. Streamline interposer holding a session past kDataLoaded) keep
-    //   their own native session without starving subsequent short-lived callers.
-    // - Short-lived sequential create -> load -> query -> destroy callers park their loaded
-    //   handle in the idle freelist on DestroySession and reuse it on the next CreateSession +
-    //   LoadSettings with zero concurrent sharing of one DRS handle across threads or callers.
-    // - Up to kMaxIdleSessions (4) handles can be parked so even overlapping short-lived callers
-    //   stay isolated on exclusive handles.
+    // Streamline (sl.interposer, sl.common), _nvngx.dll, and render plugins open ~29 read-only
+    // DRS sessions during startup (often holding multiple concurrent read-only handles open at
+    // once), each re-parsing the ~2 MB nvdrsdb0.bin database (~0.19 s each).
+    //
+    // While active (kPostPostLoad -> kDataLoaded):
+    // - The first CreateSession adopts one native NvDRSSessionHandle; subsequent CreateSession
+    //   calls bump its refcount and return the shared read-only handle.
+    // - LoadSettings deduplicates concurrent loads via CONDITION_VARIABLE and returns instant
+    //   cache hits once loaded.
+    // - DestroySession decrements the refcount and defers real destruction while active or
+    //   while openRefs > 0.
+    // - Any mutating or stateful Enum* DRS query disables pooling immediately so subsequent
+    //   CreateSession calls receive private native handles.
+    // - Teardown() at kDataLoaded disables pooling and destroys the shared handle + releases
+    //   our pinned NvAPI_Initialize ref immediately if openRefs == 0, or automatically when the
+    //   last open holder calls DestroySession.
     class DrsPoolCore
     {
     public:
-        static constexpr std::size_t kMaxIdleSessions = 4;
-        static constexpr std::size_t kMaxTrackedNative = 128;
-
         DrsPoolCore() = default;
 
         void Reset(bool active, bool pinnedNvapi) noexcept;
@@ -93,7 +95,7 @@ namespace asyncshader::nvapi_drs
         StatsSnapshot GetStats() noexcept;
 
     private:
-        bool DestroyBatchAndMaybeUnload(const std::vector<void*>& sessionsToDestroy, bool doUnload);
+        bool DestroyAndMaybeUnload(void* sessionToDestroy, bool doUnload);
 
         std::atomic<NvapiDrsCreateFn> m_origCreate{ nullptr };
         std::atomic<NvapiDrsLoadFn> m_origLoad{ nullptr };
@@ -101,16 +103,13 @@ namespace asyncshader::nvapi_drs
         std::atomic<NvapiUnloadFn> m_origUnload{ nullptr };
 
         SRWLOCK m_lock = SRWLOCK_INIT;
+        CONDITION_VARIABLE m_loadCv = CONDITION_VARIABLE_INIT;
         std::atomic<bool> m_active{ false };
+        void* m_sharedSession = nullptr;
+        bool m_sharedLoaded = false;
+        bool m_sharedLoading = false;
+        std::uint64_t m_sharedRefs = 0;
         bool m_pinnedNvapi = false;
-
-        // Fresh native sessions created while active: handle -> has completed LoadSettings(rc==0).
-        // Caller owns these natively unless adopted into m_idleLoaded on DestroySession.
-        std::unordered_map<void*, bool> m_nativeActive;
-        // Idle, already-loaded handles owned by our pool and ready for exclusive checkout.
-        std::vector<void*> m_idleLoaded;
-        // Pool-owned handles currently checked out to a single exclusive caller: handle -> loadHitServed.
-        std::unordered_map<void*, bool> m_checkedOutFromPool;
 
         std::uint64_t m_creates = 0;
         std::uint64_t m_createReuses = 0;

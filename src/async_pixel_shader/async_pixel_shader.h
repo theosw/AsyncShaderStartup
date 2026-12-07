@@ -36,6 +36,7 @@ namespace asyncshader::async_ps
 
     int ResolveWorkerThreadCount(int requested) noexcept;
     bool IsValidDxbcContainer(const void* bytecode, std::size_t len) noexcept;
+    bool IsDummySwapChainDesc(const DXGI_SWAP_CHAIN_DESC* scDesc) noexcept;
 
     bool Install(const Config& cfg);
     void OnDataLoaded();

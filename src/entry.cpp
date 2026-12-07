@@ -31,6 +31,7 @@ namespace
     std::wstring g_cacheDir;
     std::atomic<bool> g_installedAtPostPostLoad{ false };
     std::atomic<bool> g_dataLoadedHandled{ false };
+    std::atomic<bool> g_gameplayStartHandled{ false };
 
     void LogRuntimeBanner(const asyncshader::skse::SKSEInterface* skse)
     {
@@ -61,6 +62,16 @@ namespace
                     asyncshader::async_ps::OnDataLoaded();
                     asyncshader::nvapi_drs::OnDataLoaded();
                     asyncshader::compiler_cache::OnDataLoaded();
+                }
+                break;
+            case asyncshader::skse::kMessage_PreLoadGame:
+                if (!g_gameplayStartHandled.exchange(true, std::memory_order_acq_rel)) {
+                    asyncshader::compiler_cache::OnGameplayStart("kPreLoadGame");
+                }
+                break;
+            case asyncshader::skse::kMessage_NewGame:
+                if (!g_gameplayStartHandled.exchange(true, std::memory_order_acq_rel)) {
+                    asyncshader::compiler_cache::OnGameplayStart("kNewGame");
                 }
                 break;
             default:

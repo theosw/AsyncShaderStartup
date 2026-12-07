@@ -32,5 +32,12 @@ namespace asyncshader::compiler_cache
     bool InstallCompileCache(
         const std::wstring& cacheDir, const CompileConfig& cfg);
 
+    // Flushes any pre-kDataLoaded dirty entries to disk while keeping D3dCompileCache active so
+    // plugins whose kDataLoaded listeners run alphabetically after AsyncShaderStartup (e.g.
+    // LocalMapUpgrade) still hit the cache.
     void OnDataLoaded();
+
+    // Persists any remaining dirty entries, disables D3dCompileCache, and frees RAM at gameplay start
+    // (kMessage_PreLoadGame or kMessage_NewGame, whichever fires first).
+    void OnGameplayStart(const char* eventName);
 }  // namespace asyncshader::compiler_cache

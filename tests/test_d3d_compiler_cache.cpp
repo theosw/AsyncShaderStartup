@@ -1,4 +1,5 @@
 #include "common/detour.h"
+#include "common/hashing.h"
 #include "d3d_compiler_cache/blob_disk_cache.h"
 #include "d3d_compiler_cache/d3d_compiler_cache.h"
 
@@ -241,6 +242,7 @@ namespace
         CHECK(asyncshader::compiler_cache::InstallCompileCache(tmpDir.wstring(), cfg));
 
         const char* src = "float4 main() : SV_TARGET { return float4(0.2, 0.4, 0.6, 1.0); }";
+        const char* srcPostDataLoaded = "float4 main() : SV_TARGET { return float4(0.8, 0.2, 0.1, 1.0); }";
         ID3DBlob* b1 = nullptr;
         ID3DBlob* b2 = nullptr;
         ID3DBlob* b3 = nullptr;
@@ -253,11 +255,55 @@ namespace
             CHECK(b1->GetBufferSize() == b3->GetBufferSize());
             CHECK(std::memcmp(b1->GetBufferPointer(), b3->GetBufferPointer(), b1->GetBufferSize()) == 0);
         }
+
+        // kDataLoaded flushes pre-kDataLoaded misses to disk while keeping D3dCompileCache ACTIVE
+        // so plugins whose kDataLoaded listener runs after AsyncShaderStartup (e.g. LocalMapUpgrade)
+        // still hit and persist to the cache!
+        asyncshader::compiler_cache::OnDataLoaded();
+        CHECK(std::filesystem::exists(tmpDir / "d3d47_compile.cache"));
+
+        ID3DBlob* bPostHit = nullptr;
+        ID3DBlob* bPostNew1 = nullptr;
+        ID3DBlob* bPostNew2 = nullptr;
+        CHECK(SUCCEEDED(D3DCompile(src, std::strlen(src), "test.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &bPostHit, nullptr)));
+        CHECK(SUCCEEDED(D3DCompile(srcPostDataLoaded, std::strlen(srcPostDataLoaded), "late.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &bPostNew1, nullptr)));
+        CHECK(SUCCEEDED(D3DCompile(srcPostDataLoaded, std::strlen(srcPostDataLoaded), "late.hlsl", nullptr, nullptr, "main", "ps_5_0", 0, 0, &bPostNew2, nullptr)));
+        CHECK(bPostHit && bPostNew1 && bPostNew2);
+        if (b1 && bPostHit) {
+            CHECK(b1->GetBufferSize() == bPostHit->GetBufferSize());
+            CHECK(std::memcmp(b1->GetBufferPointer(), bPostHit->GetBufferPointer(), b1->GetBufferSize()) == 0);
+        }
+        if (bPostNew1 && bPostNew2) {
+            CHECK(bPostNew1->GetBufferSize() == bPostNew2->GetBufferSize());
+            CHECK(std::memcmp(bPostNew1->GetBufferPointer(), bPostNew2->GetBufferPointer(), bPostNew1->GetBufferSize()) == 0);
+        }
+
+        // Verify post-kDataLoaded miss was already persisted to disk BEFORE OnGameplayStart (for main-menu-only runs)
+        HMODULE hD3d47 = LoadLibraryExW(L"D3DCOMPILER_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        CHECK(hD3d47 != nullptr);
+        if (hD3d47) {
+            wchar_t modPath[MAX_PATH * 4]{};
+            std::array<std::uint8_t, 32> sha{};
+            if (GetModuleFileNameW(hD3d47, modPath, static_cast<DWORD>(std::size(modPath) - 1)) &&
+                asyncshader::hash::FileSha256(modPath, sha)) {
+                asyncshader::compiler_cache::BlobDiskCache reloadCheck;
+                asyncshader::compiler_cache::CacheLimits lim{ 64, 4, 4u << 20 };
+                reloadCheck.Initialize((tmpDir / "d3d47_compile.cache").wstring(), sha, lim);
+                CHECK(reloadCheck.GetStats().preloadedEntries == 2);
+                reloadCheck.FlushAndClear();
+            }
+            FreeLibrary(hD3d47);
+        }
+
         if (b1) b1->Release();
         if (b2) b2->Release();
         if (b3) b3->Release();
+        if (bPostHit) bPostHit->Release();
+        if (bPostNew1) bPostNew1->Release();
+        if (bPostNew2) bPostNew2->Release();
 
-        asyncshader::compiler_cache::OnDataLoaded();
+        // Gameplay start (kPreLoadGame / kNewGame) frees RAM and deactivates D3dCompileCache
+        asyncshader::compiler_cache::OnGameplayStart("kPreLoadGame");
         CHECK(std::filesystem::exists(tmpDir / "d3d47_compile.cache"));
     }
 }  // namespace

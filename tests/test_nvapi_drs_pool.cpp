@@ -98,7 +98,7 @@ namespace
         CHECK(g_realUnloads.load() == 0);
 
         const auto before = pool.GetStats();
-        CHECK(before.creates == 29 && before.createReuses == 28 && before.createFallbacks == 1);
+        CHECK(before.creates == 29 && before.createReuses == 28 && before.createFallbacks == 0);
         CHECK(before.loads == 29 && before.loadHits == 28 && before.realLoads == 1);
         CHECK(before.destroys == 29 && before.destroyDeferred == 29 && before.openRefs == 0);
 
@@ -116,51 +116,100 @@ namespace
         CHECK(g_realDestroys.load() == 2);
     }
 
-    void TestConcurrentCallers()
+    // Reproduces the exact LoreRim 5.0.4.3 startup call pattern:
+    // 6 concurrent long-lived read-only holders (TrueHUD/TRP + Streamline/NGX) stay open past
+    // kDataLoaded alongside 26 short-lived create -> load -> destroy calls (32 creates, 29 loads,
+    // 26 destroys). Shared ref-counted pooling collapses all 29 loads into 1 real load!
+    void TestLoreRimMultiConcurrentHolders()
     {
-        ResetMocks(15);
+        ResetMocks();
         asyncshader::nvapi_drs::DrsPoolCore pool;
         BindMocks(pool, true, true);
 
-        // Seed and load the shared session once, then release so it sits idle in the pool.
-        void* seed = nullptr;
-        CHECK(pool.CreateSession(&seed) == 0);
-        CHECK(pool.LoadSettings(seed) == 0);
-        CHECK(pool.DestroySession(seed) == 0);
+        std::vector<void*> longLived;
+        for (int i = 0; i < 6; ++i) {
+            void* h = nullptr;
+            CHECK(pool.CreateSession(&h) == 0 && h != nullptr);
+            if (i < 3) {
+                CHECK(pool.LoadSettings(h) == 0);
+            }
+            longLived.push_back(h);
+        }
+
+        for (int i = 0; i < 26; ++i) {
+            void* h = nullptr;
+            CHECK(pool.CreateSession(&h) == 0 && h == longLived[0]);
+            CHECK(pool.LoadSettings(h) == 0);
+            CHECK(pool.DestroySession(h) == 0);
+        }
+
+        const auto st = pool.GetStats();
+        CHECK(st.creates == 32 && st.createReuses == 31 && st.createFallbacks == 0);
+        CHECK(st.loads == 29 && st.loadHits == 28 && st.realLoads == 1);
+        CHECK(st.destroys == 26 && st.destroyDeferred == 26 && st.openRefs == 6);
         CHECK(g_realCreates.load() == 1 && g_realLoads.load() == 1 && g_realDestroys.load() == 0);
 
-        // Hammer concurrently from 8 threads: single-holder-at-a-time means concurrent overlapping
-        // callers get private native sessions (zero concurrent sharing of one DRS handle!), while
-        // non-overlapping callers reuse seed cleanly.
-        std::atomic<int> activeHoldersOfSeed{ 0 };
-        std::atomic<int> maxConcurrentOnSeed{ 0 };
+        // Teardown at kDataLoaded retains the shared session while 6 refs remain open
+        CHECK(!pool.Teardown());
+        CHECK(g_realDestroys.load() == 0);
+        CHECK(g_realUnloads.load() == 0);
+        CHECK(pool.GetStats().openRefs == 6);
+
+        // New post-teardown sessions get private native handles
+        void* postH = nullptr;
+        CHECK(pool.CreateSession(&postH) == 0 && postH != nullptr && postH != longLived[0]);
+        CHECK(pool.LoadSettings(postH) == 0);
+        CHECK(pool.DestroySession(postH) == 0);
+        CHECK(g_realCreates.load() == 2 && g_realLoads.load() == 2 && g_realDestroys.load() == 1);
+
+        // First 5 long-lived releases defer destruction; 6th destroys the shared session + unloads NVAPI
+        for (int i = 0; i < 5; ++i) {
+            CHECK(pool.DestroySession(longLived[i]) == 0);
+            CHECK(g_realDestroys.load() == 1);
+            CHECK(g_realUnloads.load() == 0);
+        }
+        CHECK(pool.DestroySession(longLived[5]) == 0);
+        CHECK(g_realDestroys.load() == 2);
+        CHECK(g_realUnloads.load() == 1);
+        CHECK(pool.GetStats().openRefs == 0);
+        CHECK(!pool.GetStats().hasSharedSession);
+    }
+
+    void TestConcurrentLoadDeduplication()
+    {
+        ResetMocks(25);
+        asyncshader::nvapi_drs::DrsPoolCore pool;
+        BindMocks(pool, true, true);
+
+        // Adopt the shared session before loading, then hammer LoadSettings concurrently from 8 threads.
+        void* seed = nullptr;
+        CHECK(pool.CreateSession(&seed) == 0 && seed != nullptr);
+
         std::vector<std::thread> threads;
         for (int t = 0; t < 8; ++t) {
             threads.emplace_back([&]() {
-                for (int i = 0; i < 10; ++i) {
+                for (int i = 0; i < 5; ++i) {
                     void* h = nullptr;
-                    CHECK(pool.CreateSession(&h) == 0 && h != nullptr);
-                    if (h == seed) {
-                        const int cur = activeHoldersOfSeed.fetch_add(1, std::memory_order_acq_rel) + 1;
-                        int prevMax = maxConcurrentOnSeed.load(std::memory_order_relaxed);
-                        while (cur > prevMax && !maxConcurrentOnSeed.compare_exchange_weak(prevMax, cur)) {}
-                    }
+                    CHECK(pool.CreateSession(&h) == 0 && h == seed);
                     CHECK(pool.LoadSettings(h) == 0);
-                    if (h == seed) {
-                        activeHoldersOfSeed.fetch_sub(1, std::memory_order_acq_rel);
-                    }
                     CHECK(pool.DestroySession(h) == 0);
                 }
             });
         }
         for (auto& th : threads) th.join();
 
-        CHECK(maxConcurrentOnSeed.load() <= 1);  // Never shared concurrently!
+        // All 40 concurrent loads deduplicated into exactly 1 real LoadSettings call!
+        CHECK(g_realCreates.load() == 1);
+        CHECK(g_realLoads.load() == 1);
+        CHECK(g_realDestroys.load() == 0);
+
+        CHECK(pool.DestroySession(seed) == 0);
         const auto s = pool.GetStats();
         CHECK(s.openRefs == 0);
+        CHECK(s.loads == 40 && s.loadHits == 39 && s.realLoads == 1);
 
         CHECK(pool.Teardown());
-        CHECK(g_realDestroys.load() == g_realCreates.load());
+        CHECK(g_realDestroys.load() == 1);
         CHECK(g_realUnloads.load() == 1);
     }
 
@@ -177,6 +226,7 @@ namespace
         CHECK(!asyncshader::nvapi_drs::IsMutatingOrStatefulDrsId(asyncshader::nvapi_drs::kNvapiDrsDestroySession));
         CHECK(!asyncshader::nvapi_drs::IsMutatingOrStatefulDrsId(0x73BF8338u));  // GetSetting (read-only)
 
+        // Case A: Mutating API queried while openRefs == 0 -> immediate bailout + free!
         ResetMocks();
         asyncshader::nvapi_drs::DrsPoolCore pool;
         BindMocks(pool, true, true);
@@ -189,7 +239,6 @@ namespace
         }
         CHECK(g_realCreates.load() == 1 && g_realDestroys.load() == 0);
 
-        // Mutating API queried while openRefs == 0 -> immediate bailout + free!
         pool.OnMutatingApiQueried(0x577DD202u);
         CHECK(g_realDestroys.load() == 1);
         CHECK(g_realUnloads.load() == 1);
@@ -203,90 +252,27 @@ namespace
         CHECK(pool.DestroySession(h2) == 0);
         CHECK(g_realCreates.load() == 2 && g_realLoads.load() == 2 && g_realDestroys.load() == 2);
         CHECK(g_realUnloads.load() == 1);  // no double unload
-    }
 
-    // Regression test reproducing the exact LoreRim / Nolvus startup call pattern:
-    // Caller #1 opens and loads a session and keeps it open past kDataLoaded (never destroys it),
-    // followed by 28 sequential short-lived create -> load -> destroy callers (Streamline/_nvngx).
-    // With a freelist of released loaded sessions, Caller #1 must NEVER starve the pool!
-    void TestLongLivedHolderDoesNotStarvePool()
-    {
+        // Case B: Mutating API queried while openRefs > 0 -> disables pooling immediately,
+        // gives new mutating caller a private native handle, and destroys shared session on last release.
         ResetMocks();
-        asyncshader::nvapi_drs::DrsPoolCore pool;
         BindMocks(pool, true, true);
+        void* sharedH = nullptr;
+        CHECK(pool.CreateSession(&sharedH) == 0 && sharedH != nullptr);
+        CHECK(pool.LoadSettings(sharedH) == 0);
 
-        // Long-lived Caller #1 (kept open past Teardown / kDataLoaded!)
-        void* longLived = nullptr;
-        CHECK(pool.CreateSession(&longLived) == 0 && longLived != nullptr);
-        CHECK(pool.LoadSettings(longLived) == 0);
-
-        // 28 sequential short-lived callers
-        void* pooledHandle = nullptr;
-        for (int i = 0; i < 28; ++i) {
-            void* h = nullptr;
-            CHECK(pool.CreateSession(&h) == 0 && h != nullptr);
-            CHECK(h != longLived);  // Zero concurrent sharing with long-lived holder!
-            if (i == 0) pooledHandle = h;
-            CHECK(h == pooledHandle);  // All 27 subsequent callers reuse the parked loaded session!
-            CHECK(pool.LoadSettings(h) == 0);
-            CHECK(pool.DestroySession(h) == 0);
-        }
-
-        const auto st = pool.GetStats();
-        CHECK(st.creates == 29);
-        CHECK(st.createReuses == 27);
-        CHECK(st.loads == 29);
-        CHECK(st.loadHits == 27);   // >= 27 cache hits!
-        CHECK(st.realLoads == 2);   // 1 for longLived + 1 for first short-lived caller
-        CHECK(st.openRefs == 0);    // Pooled handle is parked idle, not checked out!
-        CHECK(g_realCreates.load() == 2);
-        CHECK(g_realLoads.load() == 2);
+        pool.OnMutatingApiQueried(0x577DD202u);
         CHECK(g_realDestroys.load() == 0);
-
-        // Teardown at kDataLoaded destroys the parked pooled handle and releases NvAPI_Unload immediately!
-        CHECK(pool.Teardown());
-        CHECK(g_realDestroys.load() == 1);  // pooledHandle destroyed
-        CHECK(g_realUnloads.load() == 1);   // pinned NVAPI ref released cleanly at kDataLoaded!
-
-        // Long-lived caller destroys its own native session much later -> native destroy, no double unload
-        CHECK(pool.DestroySession(longLived) == 0);
-        CHECK(g_realDestroys.load() == 2);
-        CHECK(g_realUnloads.load() == 1);
-    }
-
-    void TestOpenRefSurvivesTeardown()
-    {
-        ResetMocks();
-        asyncshader::nvapi_drs::DrsPoolCore pool;
-        BindMocks(pool, true, true);
-
-        // Seed 1 loaded handle into the freelist
-        void* seed = nullptr;
-        CHECK(pool.CreateSession(&seed) == 0);
-        CHECK(pool.LoadSettings(seed) == 0);
-        CHECK(pool.DestroySession(seed) == 0);
-        CHECK(g_realDestroys.load() == 0);
-
-        // Caller A checks out the pooled handle; concurrent Caller B gets a private native session
-        void* h1 = nullptr;
-        void* h2 = nullptr;
-        CHECK(pool.CreateSession(&h1) == 0 && h1 == seed);
-        CHECK(pool.LoadSettings(h1) == 0);  // cache hit!
-        CHECK(pool.CreateSession(&h2) == 0 && h2 != nullptr && h2 != h1);
-        CHECK(pool.DestroySession(h2) == 0);  // unloaded native h2 destroyed immediately
-        CHECK(g_realDestroys.load() == 1);
-
-        // Teardown while pooled h1 is still checked out must NOT destroy h1 or unload yet
-        CHECK(!pool.Teardown());
-        CHECK(g_realDestroys.load() == 1);
         CHECK(g_realUnloads.load() == 0);
-        CHECK(pool.GetStats().openRefs == 1);
 
-        // Releasing h1 now triggers the deferred real DestroySession + Unload
-        CHECK(pool.DestroySession(h1) == 0);
-        CHECK(g_realDestroys.load() == 2);
-        CHECK(g_realUnloads.load() == 1);
-        CHECK(pool.GetStats().openRefs == 0);
+        void* writerH = nullptr;
+        CHECK(pool.CreateSession(&writerH) == 0 && writerH != nullptr && writerH != sharedH);
+        CHECK(pool.LoadSettings(writerH) == 0);
+        CHECK(pool.DestroySession(writerH) == 0);
+        CHECK(g_realDestroys.load() == 1 && g_realUnloads.load() == 0);
+
+        CHECK(pool.DestroySession(sharedH) == 0);
+        CHECK(g_realDestroys.load() == 2 && g_realUnloads.load() == 1);
     }
 
     void TestIdleTeardownUnloadsPinnedNvapi()
@@ -334,7 +320,7 @@ namespace
         CHECK(ok);
         if (!ok) return;
 
-        // Exercise live nvapi_QueryInterface through our installed detour
+        // Exercise live nvapi_QueryInterface through our installed detour (including overlapping refs)
         HMODULE hLive = GetModuleHandleW(L"nvapi64.dll");
         CHECK(hLive != nullptr);
         auto qi = reinterpret_cast<asyncshader::nvapi_drs::NvapiQueryInterfaceFn>(
@@ -349,14 +335,19 @@ namespace
                 qi(asyncshader::nvapi_drs::kNvapiDrsDestroySession));
             CHECK(createFn && loadFn && destroyFn);
             if (createFn && loadFn && destroyFn) {
-                for (int i = 0; i < 4; ++i) {
+                void* held = nullptr;
+                CHECK(createFn(&held) == 0 && held != nullptr);
+                CHECK(loadFn(held) == 0);
+                for (int i = 0; i < 3; ++i) {
                     void* sess = nullptr;
-                    CHECK(createFn(&sess) == 0 && sess != nullptr);
+                    CHECK(createFn(&sess) == 0 && sess == held);
                     CHECK(loadFn(sess) == 0);
                     CHECK(destroyFn(sess) == 0);
                 }
+                CHECK(destroyFn(held) == 0);
                 const auto st = asyncshader::nvapi_drs::GetStats();
                 CHECK(st.creates == 4 && st.createReuses == 3 && st.loadHits == 3 && st.realLoads == 1);
+                CHECK(st.openRefs == 0);
             }
         }
         asyncshader::nvapi_drs::OnDataLoaded();
@@ -366,10 +357,9 @@ namespace
 int main()
 {
     TestSequentialReuse();
-    TestLongLivedHolderDoesNotStarvePool();
-    TestConcurrentCallers();
+    TestLoreRimMultiConcurrentHolders();
+    TestConcurrentLoadDeduplication();
     TestMutatingAndStatefulBailout();
-    TestOpenRefSurvivesTeardown();
     TestIdleTeardownUnloadsPinnedNvapi();
     TestLiveNvapiSmokeIfPresent();
 

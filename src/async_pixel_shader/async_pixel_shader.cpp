@@ -101,6 +101,7 @@ namespace asyncshader::async_ps
         D3D11CreateDeviceAndSwapChainFn g_origCreateDeviceAndSwapChain = nullptr;
         HMODULE g_sysD3d11Mod = nullptr;
         bool g_detoursInstalled = false;
+        std::atomic<DWORD> g_mainThreadId{ 0 };
         Config g_cfg{};
         std::atomic<std::uint64_t> g_maxQueuedBytes{ 256ull * 1024ull * 1024ull };
 
@@ -139,7 +140,7 @@ namespace asyncshader::async_ps
         std::uint64_t g_pendingBytes = 0;
         bool g_stopWorkers = false;
         bool g_workersStarted = false;
-        bool g_permanentlyClosed = false;
+        std::atomic<bool> g_permanentlyClosed{ false };
         std::vector<HANDLE> g_workerHandles;
         std::atomic<bool> g_active{ false };
 
@@ -767,7 +768,7 @@ namespace asyncshader::async_ps
         bool EnsureWorkersStarted(int threadCount) noexcept
         {
             sync::SrwExclusiveGuard guard(g_queueLock);
-            if (g_permanentlyClosed) return false;
+            if (g_permanentlyClosed.load(std::memory_order_acquire)) return false;
             if (g_workersStarted) return true;
 
             const int n = ResolveWorkerThreadCount(threadCount);
@@ -798,7 +799,7 @@ namespace asyncshader::async_ps
             {
                 sync::SrwExclusiveGuard guard(g_queueLock);
                 if (markPermanentlyClosed) {
-                    g_permanentlyClosed = true;
+                    g_permanentlyClosed.store(true, std::memory_order_release);
                 }
                 g_active.store(false, std::memory_order_release);
                 while (g_pendingJobs > 0) {
@@ -855,7 +856,7 @@ namespace asyncshader::async_ps
             bool hitBackpressure = false;
             try {
                 sync::SrwExclusiveGuard guard(g_queueLock);
-                if (!g_permanentlyClosed && g_active.load(std::memory_order_acquire) &&
+                if (!g_permanentlyClosed.load(std::memory_order_acquire) && g_active.load(std::memory_order_acquire) &&
                     g_workersStarted && !g_stopWorkers) {
                     if (capBytes == 0 || (g_pendingBytes + len) <= capBytes) {
                         g_queue.push_back(ap);
@@ -888,7 +889,7 @@ namespace asyncshader::async_ps
 
         bool HookDeviceInternal(ID3D11Device* dev, ID3D11DeviceContext* ctx, const Config& cfg, bool requireSysD3d11)
         {
-            if (!dev) return false;
+            if (!dev || g_permanentlyClosed.load(std::memory_order_acquire)) return false;
 
             EnsureProxyVtableInitialized();
             g_maxQueuedBytes.store(
@@ -954,35 +955,46 @@ namespace asyncshader::async_ps
                 // proxy, so Strategy 1 sees dxgi.dll. Hook System32's shared CDevice::CreatePixelShader
                 // vtable slot and issue one tiny valid ps_4_0 shader through the proxy to observe the exact
                 // underlying System32 CDevice* pointer with zero struct-offset assumptions.
+                // Never run this probe on secondary wrapped devices once the primary game device is already
+                // approved, or if a third-party hook has overwritten sysDevVt[15].
                 if (!rawDev && sysDevVt) {
-                    bool hookedSysVt = false;
-                    {
-                        sync::SrwExclusiveGuard vtGuard(g_vtLock);
-                        hookedSysVt = EnsureDeviceVtableHookedLocked(sysDevVt);
-                    }
-                    if (hookedSysVt) {
-                        ID3D11PixelShader* probePs = nullptr;
-                        t_capturedRawDev = nullptr;
-                        t_capturingRawDev = true;
-                        const HRESULT phr = dev->CreatePixelShader(
-                            kProbePsDxbc, sizeof(kProbePsDxbc), nullptr, &probePs);
-                        t_capturingRawDev = false;
-                        ID3D11Device* observed = t_capturedRawDev;
-                        t_capturedRawDev = nullptr;
-                        if (probePs) probePs->Release();
+                    if (g_approvedDeviceCount.load(std::memory_order_acquire) > 0) {
+                        Log("[AsyncPixelShader] skipping CreatePixelShader probe on secondary proxy device (owner=%s; primary device already approved)",
+                            initOwner.c_str());
+                    } else {
+                        bool hookedSysVt = false;
+                        {
+                            sync::SrwExclusiveGuard vtGuard(g_vtLock);
+                            hookedSysVt = EnsureDeviceVtableHookedLocked(sysDevVt) &&
+                                          (sysDevVt[15] == reinterpret_cast<void*>(&hk_CreatePixelShader));
+                        }
+                        if (hookedSysVt) {
+                            ID3D11PixelShader* probePs = nullptr;
+                            t_capturedRawDev = nullptr;
+                            t_capturingRawDev = true;
+                            const HRESULT phr = dev->CreatePixelShader(
+                                kProbePsDxbc, sizeof(kProbePsDxbc), nullptr, &probePs);
+                            t_capturingRawDev = false;
+                            ID3D11Device* observed = t_capturedRawDev;
+                            t_capturedRawDev = nullptr;
+                            if (probePs) probePs->Release();
 
-                        if (SUCCEEDED(phr) && observed &&
-                            IsSystem32DeviceVtable(*reinterpret_cast<void***>(observed))) {
-                            observed->AddRef();
-                            rawDev = observed;
-                            rawDev->GetImmediateContext(&rawCtx);
-                            dev = rawDev;
-                            ctx = rawCtx;
-                            Log("[AsyncPixelShader] unwrapped proxy device (owner=%s) -> System32 CDevice (%p) via CreatePixelShader probe",
-                                initOwner.c_str(), static_cast<void*>(rawDev));
+                            if (SUCCEEDED(phr) && observed &&
+                                IsSystem32DeviceVtable(*reinterpret_cast<void***>(observed))) {
+                                observed->AddRef();
+                                rawDev = observed;
+                                rawDev->GetImmediateContext(&rawCtx);
+                                dev = rawDev;
+                                ctx = rawCtx;
+                                Log("[AsyncPixelShader] unwrapped proxy device (owner=%s) -> System32 CDevice (%p) via CreatePixelShader probe",
+                                    initOwner.c_str(), static_cast<void*>(rawDev));
+                            } else {
+                                Log("[AsyncPixelShader] CreatePixelShader probe did not reach System32 CDevice (hr=0x%08X, observed=%p)",
+                                    static_cast<unsigned>(phr), static_cast<void*>(observed));
+                            }
                         } else {
-                            Log("[AsyncPixelShader] CreatePixelShader probe did not reach System32 CDevice (hr=0x%08X, observed=%p)",
-                                static_cast<unsigned>(phr), static_cast<void*>(observed));
+                            Log("[AsyncPixelShader] skipping CreatePixelShader probe because System32 CDevice slot 15 is owned by %s",
+                                pe::DescribeAddressModule(sysDevVt[15]).c_str());
                         }
                     }
                 }
@@ -1042,7 +1054,7 @@ namespace asyncshader::async_ps
                 const bool vtOk = EnsureDeviceVtableHookedLocked(finalVt);
                 if (vtOk && RegisterApprovedDeviceLocked(dev)) {
                     sync::SrwExclusiveGuard qGuard(g_queueLock);
-                    if (!g_permanentlyClosed && g_workersStarted) {
+                    if (!g_permanentlyClosed.load(std::memory_order_acquire) && g_workersStarted) {
                         g_active.store(true, std::memory_order_release);
                         hooked = true;
                     }
@@ -1059,9 +1071,17 @@ namespace asyncshader::async_ps
             ID3D11Device** ppDev, D3D_FEATURE_LEVEL* pFl, ID3D11DeviceContext** ppCtx)
         {
             const HRESULT hr = g_origCreateDevice(adapter, drvType, sw, flags, fls, numFls, sdkVer, ppDev, pFl, ppCtx);
-            if (SUCCEEDED(hr) && ppDev && *ppDev && (flags & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0 &&
+            if (SUCCEEDED(hr) && ppDev && *ppDev && !g_permanentlyClosed.load(std::memory_order_acquire) &&
+                (flags & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0 &&
                 (drvType == D3D_DRIVER_TYPE_HARDWARE || (adapter != nullptr && drvType == D3D_DRIVER_TYPE_UNKNOWN))) {
-                HookDeviceInternal(*ppDev, ppCtx ? *ppCtx : nullptr, g_cfg, true);
+                const DWORD mainTid = g_mainThreadId.load(std::memory_order_acquire);
+                const DWORD curTid = GetCurrentThreadId();
+                if (mainTid != 0 && curTid != mainTid) {
+                    Log("[AsyncPixelShader] skipping background-thread D3D11CreateDevice (tid=%lu, mainTid=%lu)",
+                        static_cast<unsigned long>(curTid), static_cast<unsigned long>(mainTid));
+                } else {
+                    HookDeviceInternal(*ppDev, ppCtx ? *ppCtx : nullptr, g_cfg, true);
+                }
             }
             return hr;
         }
@@ -1074,9 +1094,21 @@ namespace asyncshader::async_ps
         {
             const HRESULT hr = g_origCreateDeviceAndSwapChain(
                 adapter, drvType, sw, flags, fls, numFls, sdkVer, scDesc, ppSc, ppDev, pFl, ppCtx);
-            if (SUCCEEDED(hr) && ppDev && *ppDev && (flags & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0 &&
+            if (SUCCEEDED(hr) && ppDev && *ppDev && !g_permanentlyClosed.load(std::memory_order_acquire) &&
+                (flags & D3D11_CREATE_DEVICE_SINGLETHREADED) == 0 &&
                 (drvType == D3D_DRIVER_TYPE_HARDWARE || (adapter != nullptr && drvType == D3D_DRIVER_TYPE_UNKNOWN))) {
-                HookDeviceInternal(*ppDev, ppCtx ? *ppCtx : nullptr, g_cfg, true);
+                const DWORD mainTid = g_mainThreadId.load(std::memory_order_acquire);
+                const DWORD curTid = GetCurrentThreadId();
+                if (mainTid != 0 && curTid != mainTid) {
+                    Log("[AsyncPixelShader] skipping background-thread D3D11CreateDeviceAndSwapChain (tid=%lu, mainTid=%lu)",
+                        static_cast<unsigned long>(curTid), static_cast<unsigned long>(mainTid));
+                } else if (IsDummySwapChainDesc(scDesc)) {
+                    Log("[AsyncPixelShader] skipping dummy swapchain D3D11 device (%ux%u)",
+                        static_cast<unsigned>(scDesc->BufferDesc.Width),
+                        static_cast<unsigned>(scDesc->BufferDesc.Height));
+                } else {
+                    HookDeviceInternal(*ppDev, ppCtx ? *ppCtx : nullptr, g_cfg, true);
+                }
             }
             return hr;
         }
@@ -1136,6 +1168,16 @@ namespace asyncshader::async_ps
         return foundPixelShaderChunk;
     }
 
+    bool IsDummySwapChainDesc(const DXGI_SWAP_CHAIN_DESC* scDesc) noexcept
+    {
+        if (!scDesc) return false;
+        const UINT w = scDesc->BufferDesc.Width;
+        const UINT h = scDesc->BufferDesc.Height;
+        // Overlay/Present-hook discovery tools (e.g. SkyLine) create throwaway 1x1 / 8x8 / 16x16
+        // dummy swapchains to inspect IDXGISwapChain::Present. 0x0 means auto-size from HWND.
+        return (w > 0 && w < 128) && (h > 0 && h < 128);
+    }
+
     bool Install(const Config& cfg)
     {
         g_cfg = cfg;
@@ -1144,6 +1186,7 @@ namespace asyncshader::async_ps
             return false;
         }
         if (g_detoursInstalled) return true;
+        g_mainThreadId.store(GetCurrentThreadId(), std::memory_order_release);
 
         wchar_t sysDir[MAX_PATH]{};
         const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
@@ -1247,7 +1290,7 @@ namespace asyncshader::async_ps
     {
         {
             sync::SrwExclusiveGuard guard(g_queueLock);
-            g_permanentlyClosed = false;
+            g_permanentlyClosed.store(false, std::memory_order_release);
         }
         if (!g_sysD3d11Mod) {
             wchar_t sysDir[MAX_PATH]{};

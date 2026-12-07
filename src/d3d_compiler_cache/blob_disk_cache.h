@@ -72,6 +72,9 @@ namespace asyncshader::compiler_cache
         // Returns true on the first mismatch that transitions active -> false.
         bool QuarantineOnMismatch();
 
+        // Atomically writes dirty entries to disk while keeping the cache active in RAM.
+        CacheStats FlushDirtyToDisk();
+
         // Disables caching, atomically writes dirty entries if 0 mismatches, and releases all RAM.
         CacheStats FlushAndClear();
         CacheStats GetStats() noexcept;

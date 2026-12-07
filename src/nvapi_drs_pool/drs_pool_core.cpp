@@ -38,10 +38,11 @@ namespace asyncshader::nvapi_drs
     {
         sync::SrwExclusiveGuard guard(m_lock);
         m_active.store(active, std::memory_order_release);
+        m_sharedSession = nullptr;
+        m_sharedLoaded = false;
+        m_sharedLoading = false;
+        m_sharedRefs = 0;
         m_pinnedNvapi = pinnedNvapi;
-        m_nativeActive.clear();
-        m_idleLoaded.clear();
-        m_checkedOutFromPool.clear();
         m_creates = 0;
         m_createReuses = 0;
         m_createFallbacks = 0;
@@ -54,15 +55,12 @@ namespace asyncshader::nvapi_drs
         m_mutations = 0;
     }
 
-    bool DrsPoolCore::DestroyBatchAndMaybeUnload(const std::vector<void*>& sessionsToDestroy, bool doUnload)
+    bool DrsPoolCore::DestroyAndMaybeUnload(void* sessionToDestroy, bool doUnload)
     {
-        bool destroyedAny = false;
-        const NvapiDrsDestroyFn destroyFn = m_origDestroy.load(std::memory_order_acquire);
-        if (destroyFn) {
-            for (void* h : sessionsToDestroy) {
-                if (h && destroyFn(h) == 0) {
-                    destroyedAny = true;
-                }
+        bool destroyed = false;
+        if (sessionToDestroy) {
+            if (const NvapiDrsDestroyFn destroyFn = m_origDestroy.load(std::memory_order_acquire)) {
+                destroyed = (destroyFn(sessionToDestroy) == 0);
             }
         }
         if (doUnload) {
@@ -70,7 +68,7 @@ namespace asyncshader::nvapi_drs
                 unloadFn();
             }
         }
-        return destroyedAny;
+        return destroyed;
     }
 
     int DrsPoolCore::CreateSession(void** phSession)
@@ -80,30 +78,34 @@ namespace asyncshader::nvapi_drs
             return origCreate ? origCreate(phSession) : -1;
         }
 
-        try {
+        bool canAdopt = false;
+        {
             sync::SrwExclusiveGuard guard(m_lock);
             ++m_creates;
-            if (m_active.load(std::memory_order_acquire) && !m_idleLoaded.empty()) {
-                void* reused = m_idleLoaded.back();
-                m_idleLoaded.pop_back();
-                m_checkedOutFromPool[reused] = false;
-                *phSession = reused;
+            if (m_active.load(std::memory_order_acquire) && m_sharedSession) {
+                ++m_sharedRefs;
+                *phSession = m_sharedSession;
                 ++m_createReuses;
                 return 0;
             }
-            ++m_createFallbacks;
-        } catch (...) {
-            // Fall through to native CreateSession on allocation failure.
+            if (m_active.load(std::memory_order_acquire) && !m_sharedSession) {
+                canAdopt = true;
+            } else {
+                ++m_createFallbacks;
+            }
         }
 
         const int rc = origCreate(phSession);
-        if (rc == 0 && *phSession && m_active.load(std::memory_order_acquire)) {
-            try {
-                sync::SrwExclusiveGuard guard(m_lock);
-                if (m_active.load(std::memory_order_acquire) && m_nativeActive.size() < kMaxTrackedNative) {
-                    m_nativeActive[*phSession] = false;
-                }
-            } catch (...) {
+        if (canAdopt && rc == 0 && *phSession) {
+            sync::SrwExclusiveGuard guard(m_lock);
+            if (m_active.load(std::memory_order_acquire) && !m_sharedSession) {
+                m_sharedSession = *phSession;
+                m_sharedLoaded = false;
+                m_sharedLoading = false;
+                m_sharedRefs = 1;
+            } else {
+                // Another thread adopted first or pooling deactivated mid-call; caller owns this private handle.
+                ++m_createFallbacks;
             }
         }
         return rc;
@@ -114,17 +116,23 @@ namespace asyncshader::nvapi_drs
         const NvapiDrsLoadFn origLoad = m_origLoad.load(std::memory_order_acquire);
         if (!origLoad) return -1;
 
+        bool isShared = false;
         {
             sync::SrwExclusiveGuard guard(m_lock);
             ++m_loads;
-            if (hSession && m_active.load(std::memory_order_acquire)) {
-                auto it = m_checkedOutFromPool.find(hSession);
-                if (it != m_checkedOutFromPool.end() && !it->second) {
-                    // First LoadSettings on a pooled, already-loaded handle: instant hit.
-                    // Any explicit second LoadSettings by the same holder falls through to real load.
-                    it->second = true;
+            if (hSession && hSession == m_sharedSession) {
+                while (m_sharedLoading && hSession == m_sharedSession) {
+                    SleepConditionVariableSRW(&m_loadCv, &m_lock, INFINITE, 0);
+                }
+                if (hSession == m_sharedSession &&
+                    m_active.load(std::memory_order_acquire) &&
+                    m_sharedLoaded) {
                     ++m_loadHits;
                     return 0;
+                }
+                if (hSession == m_sharedSession) {
+                    m_sharedLoading = true;
+                    isShared = true;
                 }
             }
         }
@@ -133,16 +141,35 @@ namespace asyncshader::nvapi_drs
         const int rc = origLoad(hSession);
         const std::uint64_t dt = timing::NowNs() - t0;
 
+        void* cleanupSession = nullptr;
+        bool doUnload = false;
         {
             sync::SrwExclusiveGuard guard(m_lock);
             ++m_realLoads;
             m_realLoadNs += dt;
-            if (rc == 0 && hSession) {
-                auto it = m_nativeActive.find(hSession);
-                if (it != m_nativeActive.end()) {
-                    it->second = true;
+            if (isShared) {
+                if (rc == 0 && hSession == m_sharedSession) {
+                    m_sharedLoaded = true;
+                }
+                m_sharedLoading = false;
+                WakeAllConditionVariable(&m_loadCv);
+
+                // Defensive cleanup if pooling deactivated while loading and no open refs remain.
+                if (!m_active.load(std::memory_order_acquire) &&
+                    m_sharedRefs == 0 && hSession == m_sharedSession) {
+                    cleanupSession = m_sharedSession;
+                    m_sharedSession = nullptr;
+                    m_sharedLoaded = false;
+                    if (m_pinnedNvapi) {
+                        m_pinnedNvapi = false;
+                        doUnload = true;
+                    }
                 }
             }
+        }
+
+        if (cleanupSession || doUnload) {
+            DestroyAndMaybeUnload(cleanupSession, doUnload);
         }
         return rc;
     }
@@ -153,45 +180,28 @@ namespace asyncshader::nvapi_drs
         if (!origDestroy) return -1;
 
         bool doUnload = false;
-        if (hSession) {
-            try {
-                sync::SrwExclusiveGuard guard(m_lock);
-                ++m_destroys;
-                const bool active = m_active.load(std::memory_order_acquire);
-
-                // Case 1: Handle checked out from our pool.
-                auto pit = m_checkedOutFromPool.find(hSession);
-                if (pit != m_checkedOutFromPool.end()) {
-                    m_checkedOutFromPool.erase(pit);
-                    if (active && m_idleLoaded.size() < kMaxIdleSessions) {
-                        m_idleLoaded.push_back(hSession);
-                        ++m_destroyDeferred;
-                        return 0;
-                    }
-                    if (!active && m_idleLoaded.empty() && m_checkedOutFromPool.empty() && m_pinnedNvapi) {
-                        m_pinnedNvapi = false;
-                        doUnload = true;
-                    }
-                } else {
-                    // Case 2: Fresh native handle created while active.
-                    auto nit = m_nativeActive.find(hSession);
-                    if (nit != m_nativeActive.end()) {
-                        const bool loaded = nit->second;
-                        m_nativeActive.erase(nit);
-                        if (active && loaded && m_idleLoaded.size() < kMaxIdleSessions) {
-                            // Park this loaded handle in the freelist for exclusive reuse by future callers!
-                            m_idleLoaded.push_back(hSession);
-                            ++m_destroyDeferred;
-                            return 0;
-                        }
-                    }
-                }
-            } catch (...) {
-                // Fall through to native destroy if parking fails.
-            }
-        } else {
+        {
             sync::SrwExclusiveGuard guard(m_lock);
             ++m_destroys;
+            if (hSession && hSession == m_sharedSession) {
+                if (m_sharedRefs > 0) --m_sharedRefs;
+                if (m_active.load(std::memory_order_acquire) || m_sharedRefs > 0) {
+                    ++m_destroyDeferred;
+                    return 0;
+                }
+                while (m_sharedLoading && hSession == m_sharedSession) {
+                    SleepConditionVariableSRW(&m_loadCv, &m_lock, INFINITE, 0);
+                }
+                if (hSession != m_sharedSession) {
+                    return 0;
+                }
+                m_sharedSession = nullptr;
+                m_sharedLoaded = false;
+                if (m_pinnedNvapi) {
+                    m_pinnedNvapi = false;
+                    doUnload = true;
+                }
+            }
         }
 
         const int rc = origDestroy(hSession);
@@ -205,37 +215,49 @@ namespace asyncshader::nvapi_drs
 
     void DrsPoolCore::OnMutatingApiQueried(std::uint32_t /*id*/)
     {
-        std::vector<void*> toDestroy;
+        void* toDestroy = nullptr;
         bool doUnload = false;
         {
             sync::SrwExclusiveGuard guard(m_lock);
             ++m_mutations;
             m_active.store(false, std::memory_order_release);
-            toDestroy.swap(m_idleLoaded);
-            m_nativeActive.clear();
-            if (m_checkedOutFromPool.empty() && m_pinnedNvapi) {
+            if (m_sharedSession && m_sharedRefs == 0 && !m_sharedLoading) {
+                toDestroy = m_sharedSession;
+                m_sharedSession = nullptr;
+                m_sharedLoaded = false;
+                if (m_pinnedNvapi) {
+                    m_pinnedNvapi = false;
+                    doUnload = true;
+                }
+            } else if (!m_sharedSession && m_pinnedNvapi) {
                 m_pinnedNvapi = false;
                 doUnload = true;
             }
         }
-        DestroyBatchAndMaybeUnload(toDestroy, doUnload);
+        DestroyAndMaybeUnload(toDestroy, doUnload);
     }
 
     bool DrsPoolCore::Teardown()
     {
-        std::vector<void*> toDestroy;
+        void* toDestroy = nullptr;
         bool doUnload = false;
         {
             sync::SrwExclusiveGuard guard(m_lock);
             m_active.store(false, std::memory_order_release);
-            toDestroy.swap(m_idleLoaded);
-            m_nativeActive.clear();
-            if (m_checkedOutFromPool.empty() && m_pinnedNvapi) {
+            if (m_sharedSession && m_sharedRefs == 0 && !m_sharedLoading) {
+                toDestroy = m_sharedSession;
+                m_sharedSession = nullptr;
+                m_sharedLoaded = false;
+                if (m_pinnedNvapi) {
+                    m_pinnedNvapi = false;
+                    doUnload = true;
+                }
+            } else if (!m_sharedSession && m_pinnedNvapi) {
                 m_pinnedNvapi = false;
                 doUnload = true;
             }
         }
-        return DestroyBatchAndMaybeUnload(toDestroy, doUnload);
+        return DestroyAndMaybeUnload(toDestroy, doUnload);
     }
 
     StatsSnapshot DrsPoolCore::GetStats() noexcept
@@ -252,10 +274,9 @@ namespace asyncshader::nvapi_drs
         s.destroys = m_destroys;
         s.destroyDeferred = m_destroyDeferred;
         s.mutations = m_mutations;
-        s.openRefs = m_checkedOutFromPool.size();
-        s.pooledIdle = m_idleLoaded.size();
+        s.openRefs = m_sharedRefs;
         s.active = m_active.load(std::memory_order_acquire);
-        s.hasSharedSession = !m_idleLoaded.empty() || !m_checkedOutFromPool.empty();
+        s.hasSharedSession = (m_sharedSession != nullptr);
         s.pinnedNvapi = m_pinnedNvapi;
         return s;
     }

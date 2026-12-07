@@ -48,6 +48,7 @@ namespace asyncshader::compiler_cache
         D3DCreateBlobFn g_compileCreateBlob = nullptr;
         CompileConfig g_compileCfg{};
         std::atomic<bool> g_compileInstalled{ false };
+        std::atomic<bool> g_afterDataLoaded{ false };
 
         HRESULT WINAPI hk_D3DCompile(
             LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
@@ -127,7 +128,12 @@ namespace asyncshader::compiler_cache
                 if (bptr && bsz > 0 && bsz <= (4u << 20)) {
                     std::vector<std::uint8_t> copy(bsz);
                     std::memcpy(copy.data(), bptr, bsz);
-                    CompileCache().Insert(key, std::move(copy));
+                    if (CompileCache().Insert(key, std::move(copy)) &&
+                        g_afterDataLoaded.load(std::memory_order_acquire)) {
+                        // Persist post-kDataLoaded cold misses right away so main-menu-only runs
+                        // (without kPreLoadGame/kNewGame) still save newly compiled shaders.
+                        CompileCache().FlushDirtyToDisk();
+                    }
                 }
             }
             if (ppErrorMsgs) {
@@ -228,6 +234,7 @@ namespace asyncshader::compiler_cache
             return false;
         }
 
+        g_afterDataLoaded.store(false, std::memory_order_release);
         g_compileInstalled.store(true, std::memory_order_release);
         const CacheStats st = CompileCache().GetStats();
         Log("[D3dCompileCache] installed on D3DCOMPILER_47.dll!D3DCompile (sha256=%.16s..., preloaded=%zu, patchLen=%zu)",
@@ -237,18 +244,33 @@ namespace asyncshader::compiler_cache
 
     void OnDataLoaded()
     {
-        if (g_compileInstalled.load(std::memory_order_acquire)) {
-            const CacheStats s = CompileCache().FlushAndClear();
-            Log("[D3dCompileCache] SUMMARY at kDataLoaded: preloaded %zu, hits %llu, misses %llu, "
-                "checks %llu, MISMATCHES %llu, skippedLimit %llu, saved %zu (dirty %d); freed",
-                s.preloadedEntries,
-                static_cast<unsigned long long>(s.hits),
-                static_cast<unsigned long long>(s.misses),
-                static_cast<unsigned long long>(s.checks),
-                static_cast<unsigned long long>(s.mismatches),
-                static_cast<unsigned long long>(s.skippedLimit),
-                s.savedEntries,
-                s.dirty ? 1 : 0);
-        }
+        if (!g_compileInstalled.load(std::memory_order_acquire)) return;
+        g_afterDataLoaded.store(true, std::memory_order_release);
+        const CacheStats s = CompileCache().FlushDirtyToDisk();
+        Log("[D3dCompileCache] active past kDataLoaded (awaiting kPreLoadGame/kNewGame): "
+            "preloaded %zu, hits %llu, misses %llu, checks %llu, MISMATCHES %llu, saved %zu",
+            s.preloadedEntries,
+            static_cast<unsigned long long>(s.hits),
+            static_cast<unsigned long long>(s.misses),
+            static_cast<unsigned long long>(s.checks),
+            static_cast<unsigned long long>(s.mismatches),
+            s.savedEntries);
+    }
+
+    void OnGameplayStart(const char* eventName)
+    {
+        if (!g_compileInstalled.load(std::memory_order_acquire)) return;
+        const CacheStats s = CompileCache().FlushAndClear();
+        Log("[D3dCompileCache] SUMMARY at %s: preloaded %zu, hits %llu, misses %llu, "
+            "checks %llu, MISMATCHES %llu, skippedLimit %llu, saved %zu (dirty %d); freed",
+            eventName ? eventName : "kGameplayStart",
+            s.preloadedEntries,
+            static_cast<unsigned long long>(s.hits),
+            static_cast<unsigned long long>(s.misses),
+            static_cast<unsigned long long>(s.checks),
+            static_cast<unsigned long long>(s.mismatches),
+            static_cast<unsigned long long>(s.skippedLimit),
+            s.savedEntries,
+            s.dirty ? 1 : 0);
     }
 }  // namespace asyncshader::compiler_cache

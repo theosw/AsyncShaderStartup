@@ -314,6 +314,34 @@ namespace asyncshader::compiler_cache
         return 0;
     }
 
+    CacheStats BlobDiskCache::FlushDirtyToDisk()
+    {
+        CacheStats snap{};
+        {
+            sync::SrwExclusiveGuard guard(m_lock);
+            const bool wasDirty = m_dirty;
+            std::size_t saved = 0;
+            try {
+                saved = SaveToDiskLocked();
+            } catch (...) {
+                saved = 0;
+            }
+            if (saved > 0) {
+                m_saved = saved;
+            }
+            snap.preloadedEntries = m_preloaded;
+            snap.savedEntries = m_saved;
+            snap.hits = m_hits.load(std::memory_order_relaxed);
+            snap.misses = m_misses.load(std::memory_order_relaxed);
+            snap.checks = m_checks.load(std::memory_order_relaxed);
+            snap.mismatches = m_mismatches.load(std::memory_order_relaxed);
+            snap.skippedLimit = m_skippedLimit.load(std::memory_order_relaxed);
+            snap.active = m_active.load(std::memory_order_acquire);
+            snap.dirty = wasDirty;
+        }
+        return snap;
+    }
+
     CacheStats BlobDiskCache::FlushAndClear()
     {
         CacheStats snap{};

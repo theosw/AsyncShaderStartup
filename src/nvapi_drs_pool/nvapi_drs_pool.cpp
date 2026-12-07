@@ -150,9 +150,9 @@ namespace asyncshader::nvapi_drs
         if (!g_installed.load(std::memory_order_acquire)) return;
         const bool freedNow = Pool().Teardown();
         const StatsSnapshot s = Pool().GetStats();
-        Log("[NvapiDrsPool] SUMMARY at kDataLoaded: creates %llu (reused %llu, native %llu), "
-            "loads %llu (hits %llu, real %llu in %.3f s), destroys %llu (parked %llu), "
-            "mutations %llu; %s (openPooledRefs %llu)",
+        Log("[NvapiDrsPool] SUMMARY at kDataLoaded: creates %llu (reused %llu, fallback %llu), "
+            "loads %llu (hits %llu, real %llu in %.3f s), destroys %llu (deferred %llu), "
+            "mutations %llu; %s (openRefs %llu)",
             static_cast<unsigned long long>(s.creates),
             static_cast<unsigned long long>(s.createReuses),
             static_cast<unsigned long long>(s.createFallbacks),

@@ -659,6 +659,49 @@ namespace
         if (bound) bound->Release();
         realCtx->PSSetShader(nullptr, nullptr, 0);
 
+        // Regression check for SkyLine / secondary wrapped devices:
+        // 1) Dummy swapchain dimensions (e.g. SkyLine 8x8 Present lookup) are recognized.
+        // 2) While primary device #1 is already approved, attaching a second ReShade-style proxy
+        //    must NOT fire Strategy 2's CreatePixelShader probe.
+        {
+            DXGI_SWAP_CHAIN_DESC scDummy8{};
+            scDummy8.BufferDesc.Width = 8;
+            scDummy8.BufferDesc.Height = 8;
+            CHECK(asyncshader::async_ps::IsDummySwapChainDesc(&scDummy8));
+
+            DXGI_SWAP_CHAIN_DESC scDummy1{};
+            scDummy1.BufferDesc.Width = 1;
+            scDummy1.BufferDesc.Height = 1;
+            CHECK(asyncshader::async_ps::IsDummySwapChainDesc(&scDummy1));
+
+            DXGI_SWAP_CHAIN_DESC scAuto{};
+            scAuto.BufferDesc.Width = 0;
+            scAuto.BufferDesc.Height = 0;
+            CHECK(!asyncshader::async_ps::IsDummySwapChainDesc(&scAuto));
+
+            DXGI_SWAP_CHAIN_DESC scReal{};
+            scReal.BufferDesc.Width = 2560;
+            scReal.BufferDesc.Height = 1440;
+            CHECK(!asyncshader::async_ps::IsDummySwapChainDesc(&scReal));
+            CHECK(!asyncshader::async_ps::IsDummySwapChainDesc(nullptr));
+
+            ID3D11Device* secDev = nullptr;
+            ID3D11DeviceContext* secCtx = nullptr;
+            D3D_FEATURE_LEVEL secFl = D3D_FEATURE_LEVEL_11_0;
+            const HRESULT secHr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &secFl, 1, D3D11_SDK_VERSION,
+                &secDev, nullptr, &secCtx);
+            CHECK(SUCCEEDED(secHr) && secDev != nullptr && secCtx != nullptr);
+            if (SUCCEEDED(secHr) && secDev && secCtx) {
+                auto* secondaryProxy = new ReShadeLikeProxyDevice(secDev);
+                CHECK(!asyncshader::async_ps::AttachDeviceForTesting(secondaryProxy, nullptr, cfg, true));
+                CHECK(secondaryProxy->proxyCreatePsCalls.load() == 0);
+                secondaryProxy->Release();
+                secCtx->Release();
+                secDev->Release();
+            }
+        }
+
         asyncshader::async_ps::DrainAndStopForTesting();
         const auto rsStats = asyncshader::async_ps::GetStats();
         CHECK(rsStats.queued == 16 && rsStats.compiled == 16 && rsStats.failed == 0);
