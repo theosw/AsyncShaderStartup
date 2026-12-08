@@ -887,9 +887,73 @@ namespace asyncshader::async_ps
             return S_OK;
         }
 
+        bool QueryDeviceAdapterDesc(ID3D11Device* dev, DXGI_ADAPTER_DESC& outDesc) noexcept
+        {
+            if (!dev) return false;
+            IDXGIDevice* dxgiDev = nullptr;
+            if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || !dxgiDev) {
+                return false;
+            }
+            IDXGIAdapter* adapter = nullptr;
+            const HRESULT ahr = dxgiDev->GetAdapter(&adapter);
+            dxgiDev->Release();
+            if (FAILED(ahr) || !adapter) {
+                return false;
+            }
+            const HRESULT dhr = adapter->GetDesc(&outDesc);
+            adapter->Release();
+            return SUCCEEDED(dhr);
+        }
+
+        std::string FormatAdapterName(const wchar_t* desc, std::size_t maxChars)
+        {
+            if (!desc) return "<unknown>";
+            std::size_t len = 0;
+            while (len < maxChars && desc[len] != L'\0') {
+                ++len;
+            }
+            if (len == 0) return "<unknown>";
+            const int needed = WideCharToMultiByte(
+                CP_UTF8, 0, desc, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+            if (needed <= 0) return "<unknown>";
+            std::string out(static_cast<std::size_t>(needed), '\0');
+            WideCharToMultiByte(
+                CP_UTF8, 0, desc, static_cast<int>(len), out.data(), needed, nullptr, nullptr);
+            return out;
+        }
+
+        bool CheckAdapterAllowed(ID3D11Device* dev, const Config& cfg, bool& outQueried)
+        {
+            DXGI_ADAPTER_DESC desc{};
+            if (!QueryDeviceAdapterDesc(dev, desc)) {
+                outQueried = false;
+                return true;
+            }
+            outQueried = true;
+            const bool hasAmdxx64 = (GetModuleHandleW(L"amdxx64.dll") != nullptr);
+            const std::string name = FormatAdapterName(
+                desc.Description, sizeof(desc.Description) / sizeof(desc.Description[0]));
+            Log("[AsyncPixelShader] adapter: %s (VendorId=0x%04X, DeviceId=0x%04X, amdxx64=%d)",
+                name.c_str(), static_cast<unsigned>(desc.VendorId), static_cast<unsigned>(desc.DeviceId),
+                hasAmdxx64 ? 1 : 0);
+            if (ShouldSkipAdapter(desc.VendorId, hasAmdxx64, cfg.allowAmdDxnavi)) {
+                Log("[AsyncPixelShader] skipping AMD DXNAVI device (amdxx64.dll) to avoid driver worker-thread crash; "
+                    "set AllowAmdDxnavi=1 to override");
+                return false;
+            }
+            return true;
+        }
+
         bool HookDeviceInternal(ID3D11Device* dev, ID3D11DeviceContext* ctx, const Config& cfg, bool requireSysD3d11)
         {
             if (!dev || g_permanentlyClosed.load(std::memory_order_acquire)) return false;
+
+            // Check the adapter before detouring PSSetShader or hooking CDevice so skipped
+            // AMD DXNAVI devices leave System32 d3d11.dll completely untouched.
+            bool adapterQueried = false;
+            if (!CheckAdapterAllowed(dev, cfg, adapterQueried)) {
+                return false;
+            }
 
             EnsureProxyVtableInitialized();
             g_maxQueuedBytes.store(
@@ -1011,6 +1075,13 @@ namespace asyncshader::async_ps
             // Never offload on a D3D11_CREATE_DEVICE_SINGLETHREADED device.
             if ((dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) != 0) {
                 Log("[AsyncPixelShader] skipping SINGLETHREADED device %p", static_cast<void*>(dev));
+                releaseTemp();
+                return false;
+            }
+
+            // Fallback adapter check on the unwrapped System32 CDevice if an outer proxy
+            // did not expose IDXGIDevice before unwrapping.
+            if (!adapterQueried && !CheckAdapterAllowed(dev, cfg, adapterQueried)) {
                 releaseTemp();
                 return false;
             }
@@ -1178,6 +1249,12 @@ namespace asyncshader::async_ps
         return (w > 0 && w < 128) && (h > 0 && h < 128);
     }
 
+    bool ShouldSkipAdapter(UINT vendorId, bool hasAmdxx64, bool allowAmdDxnavi) noexcept
+    {
+        constexpr UINT kVendorIdAmd = 0x1002u;
+        return !allowAmdDxnavi && vendorId == kVendorIdAmd && hasAmdxx64;
+    }
+
     bool Install(const Config& cfg)
     {
         g_cfg = cfg;
@@ -1239,8 +1316,9 @@ namespace asyncshader::async_ps
         }
 
         g_detoursInstalled = r1.ok || r2.ok;
-        Log("[AsyncPixelShader] installed on System32 d3d11.dll (CreateDevice=%d, CreateDeviceAndSwapChain=%d, threads=%d, maxQueuedMB=%u)",
-            r1.ok ? 1 : 0, r2.ok ? 1 : 0, ResolveWorkerThreadCount(cfg.workerThreads), cfg.maxQueuedMB);
+        Log("[AsyncPixelShader] installed on System32 d3d11.dll (CreateDevice=%d, CreateDeviceAndSwapChain=%d, threads=%d, maxQueuedMB=%u, allowAmdDxnavi=%d)",
+            r1.ok ? 1 : 0, r2.ok ? 1 : 0, ResolveWorkerThreadCount(cfg.workerThreads), cfg.maxQueuedMB,
+            cfg.allowAmdDxnavi ? 1 : 0);
         return g_detoursInstalled;
     }
 

@@ -58,6 +58,7 @@ Enabled=1
 Enabled=1
 WorkerThreads=0
 MaxQueuedMB=256
+AllowAmdDxnavi=0
 
 [NvapiDrsPool]
 Enabled=1
@@ -81,7 +82,7 @@ Logs and the optional `D3dCompileCache` file live in your SKSE user directory:
 - **Skyrim versions.** One DLL covers SE `1.5.97`, AE `1.6.x`, AE `1.7.x`, GOG, and VR with no Address Library.
 - **ENB and Community Shaders.** Works with both. The plugin hooks only System32 DLLs and never patches ENB or Community Shaders binaries in memory.
 - **ReShade, SkyLine, and Hardware Texture Streaming.** `AsyncPixelShader` chains existing `E9` and `FF 25` hooks on System32 `d3d11.dll` and unwraps proxy devices back to the real System32 `CDevice`.
-- **AMD and Intel GPUs.** `NvapiDrsPool` checks System32 `nvapi64.dll` and `NvAPI_Initialize` before patching anything and disables itself on non-NVIDIA hardware.
+- **AMD and Intel GPUs.** `NvapiDrsPool` checks System32 `nvapi64.dll` and `NvAPI_Initialize` before patching anything and disables itself on non-NVIDIA hardware. `AsyncPixelShader` also checks the device adapter via `IDXGIDevice` and auto-skips AMD DXNAVI GPUs running `amdxx64.dll`, because concurrent `CreatePixelShader` calls crash an internal `amdxx64.dll` worker thread on current Adrenalin drivers. NVIDIA rigs with an active Ryzen iGPU are unaffected, and AMD users can set `AllowAmdDxnavi=1` in the INI to test future drivers.
 - **UpscalerBasePlugin and Streamline.** `NvapiDrsPool` targets the repeated startup DRS loads made by Streamline and `_nvngx.dll`.
 
 ## Building and testing
@@ -98,7 +99,7 @@ You need Visual Studio 2022 with C++ desktop tools, CMake 3.21+, and Python 3 wi
 
 The test suite runs three binaries:
 
-- `test_async_pixel_shader_warp` exercises a real D3D11 WARP device across concurrent compilation, private-data replay, COM refcount leaks, `SetMultithreadProtected`, `SwapDeviceContextState`, 20 `CreateDeferredContext1` instances, `SINGLETHREADED` isolation, direct and ReShade-style proxy unwrapping, dummy swapchain and secondary-proxy guards, and a fullscreen triangle render target readback.
+- `test_async_pixel_shader_warp` exercises a real D3D11 WARP device across concurrent compilation, private-data replay, COM refcount leaks, `SetMultithreadProtected`, `SwapDeviceContextState`, 20 `CreateDeferredContext1` instances, `SINGLETHREADED` isolation, direct and ReShade-style proxy unwrapping, dummy swapchain and secondary-proxy guards, AMD DXNAVI adapter skip rules, and a fullscreen triangle render target readback.
 - `test_nvapi_drs_pool` tests multi-holder refcounting, concurrent load deduplication, mutating and `Enum*` bailout, teardown with open refs, and live `nvapi64.dll` when present.
 - `test_d3d_compiler_cache` checks `D3DCOMPILER_47.dll` compile caching, post-`kDataLoaded` persistence through `kPreLoadGame`, CRC and SHA-256 pinning, cache quarantine, and `E9` and `FF 25` detour chaining.
 

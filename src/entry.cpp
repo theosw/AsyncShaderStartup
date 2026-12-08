@@ -131,6 +131,7 @@ __declspec(dllexport) bool SKSEPlugin_Load(const asyncshader::skse::SKSEInterfac
     g_cfg.asyncPs.workerThreads = std::max(0, asyncshader::ini::ReadInt(iniPath, L"AsyncPixelShader", L"WorkerThreads", 0));
     g_cfg.asyncPs.maxQueuedMB = static_cast<std::uint32_t>(
         std::clamp(asyncshader::ini::ReadInt(iniPath, L"AsyncPixelShader", L"MaxQueuedMB", 256), 0, 4096));
+    g_cfg.asyncPs.allowAmdDxnavi = asyncshader::ini::ReadBool(iniPath, L"AsyncPixelShader", L"AllowAmdDxnavi", false);
 
     g_cfg.nvapiDrs.enabled = asyncshader::ini::ReadBool(iniPath, L"NvapiDrsPool", L"Enabled", true);
 

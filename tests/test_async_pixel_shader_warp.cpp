@@ -88,7 +88,14 @@ namespace
             if (m_inner) m_inner->Release();
         }
 
-        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override { return m_inner->QueryInterface(riid, ppv); }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+        {
+            if (hideDxgiDevice && riid == __uuidof(IDXGIDevice)) {
+                if (ppv) *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+            return m_inner->QueryInterface(riid, ppv);
+        }
         ULONG STDMETHODCALLTYPE AddRef() override { return m_refs.fetch_add(1, std::memory_order_relaxed) + 1; }
         ULONG STDMETHODCALLTYPE Release() override
         {
@@ -147,6 +154,7 @@ namespace
         std::atomic<int> proxyCreatePsCalls{ 0 };
         DWORD expectedMainThreadId = 0;
         std::atomic<int> wrongThreadCalls{ 0 };
+        bool hideDxgiDevice = false;
 
     private:
         ID3D11Device* m_inner = nullptr;
@@ -327,6 +335,24 @@ namespace
         std::uint32_t oob = 0xFFFFFFF0u;
         std::memcpy(badChunkOff.data() + 32, &oob, 4);
         CHECK(!asyncshader::async_ps::IsValidDxbcContainer(badChunkOff.data(), badChunkOff.size()));
+    }
+
+    void TestAdapterSkipPolicy()
+    {
+        // AMD DXNAVI (VendorId 0x1002 + amdxx64.dll) is skipped unless AllowAmdDxnavi=1.
+        CHECK(asyncshader::async_ps::ShouldSkipAdapter(0x1002u, true, false));
+        CHECK(!asyncshader::async_ps::ShouldSkipAdapter(0x1002u, true, true));
+
+        // Legacy AMD (atidxx64.dll without amdxx64.dll) is not skipped.
+        CHECK(!asyncshader::async_ps::ShouldSkipAdapter(0x1002u, false, false));
+
+        // NVIDIA (including Ryzen iGPU + RTX where amdxx64.dll may be loaded in-process) is never skipped.
+        CHECK(!asyncshader::async_ps::ShouldSkipAdapter(0x10DEu, true, false));
+        CHECK(!asyncshader::async_ps::ShouldSkipAdapter(0x10DEu, false, false));
+
+        // Intel and WARP adapters are never skipped.
+        CHECK(!asyncshader::async_ps::ShouldSkipAdapter(0x8086u, true, false));
+        CHECK(!asyncshader::async_ps::ShouldSkipAdapter(0x1414u, true, false));
     }
 
     void TestWarpAsyncPipeline(
@@ -608,6 +634,7 @@ namespace
     {
         asyncshader::async_ps::ResetStatsForTesting();
         auto* fakeProxy = new FakeProxyDevice(realDev);
+        fakeProxy->hideDxgiDevice = true;  // Exercises fallback adapter check after unwrap
         void* const origProxyCpsSlot = (*reinterpret_cast<void***>(fakeProxy))[15];
 
         asyncshader::async_ps::Config cfg{};
@@ -749,6 +776,7 @@ int main()
     }
 
     TestDxbcValidation(psList[0], vsDxbc);
+    TestAdapterSkipPolicy();
 
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;

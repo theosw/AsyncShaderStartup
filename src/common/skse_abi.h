@@ -90,6 +90,6 @@ namespace asyncshader::skse
         return (runtimeVersion & 0xFu) == 1u;
     }
 
-    inline constexpr std::uint32_t kPluginVersion = MakePluginVersion(1, 0, 1, 0);
-    inline constexpr const char* kPluginVersionString = "1.0.1";
+    inline constexpr std::uint32_t kPluginVersion = MakePluginVersion(1, 0, 2, 0);
+    inline constexpr const char* kPluginVersionString = "1.0.2";
 }  // namespace asyncshader::skse

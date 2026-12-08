@@ -15,6 +15,7 @@ namespace asyncshader::async_ps
         bool enabled = true;
         int workerThreads = 0;           // 0 = auto (clamped 2..10), else clamped 1..16
         std::uint32_t maxQueuedMB = 256; // 0 = unlimited
+        bool allowAmdDxnavi = false;     // false = auto-skip AMD DXNAVI (VendorId 0x1002 + amdxx64.dll)
     };
 
     struct StatsSnapshot
@@ -37,6 +38,7 @@ namespace asyncshader::async_ps
     int ResolveWorkerThreadCount(int requested) noexcept;
     bool IsValidDxbcContainer(const void* bytecode, std::size_t len) noexcept;
     bool IsDummySwapChainDesc(const DXGI_SWAP_CHAIN_DESC* scDesc) noexcept;
+    bool ShouldSkipAdapter(UINT vendorId, bool hasAmdxx64, bool allowAmdDxnavi) noexcept;
 
     bool Install(const Config& cfg);
     void OnDataLoaded();
