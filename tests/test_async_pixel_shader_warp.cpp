@@ -358,7 +358,8 @@ namespace
     void TestWarpAsyncPipeline(
         ID3D11Device* dev, ID3D11DeviceContext* ctx,
         const std::vector<std::uint8_t>& vsDxbc,
-        const std::vector<std::vector<std::uint8_t>>& psDxbcList)
+        const std::vector<std::vector<std::uint8_t>>& psDxbcList,
+        const std::vector<std::uint8_t>& ps93Dxbc)
     {
         asyncshader::async_ps::ResetStatsForTesting();
         asyncshader::async_ps::Config cfg{};
@@ -441,51 +442,116 @@ namespace
         }
         ctx->PSSetShader(nullptr, nullptr, 0);
 
-        // 4. Regression tests for C1/H1/H2:
-        //    - SetMultithreadProtected(TRUE/FALSE) must NOT wipe PSSetShader unwrap
-        //    - SwapDeviceContextState must NOT wipe PSSetShader unwrap
+        // 4. Regression tests for C1/H1/H2 + v1.0.3 lazy CContext::UpdateVTables() fix:
+        //    - SetMultithreadProtected(TRUE/FALSE) must NOT wipe PSSetShader unwrap, INCLUDING
+        //      on the 2nd+ call after d3d11.dll's lazy CContext::UpdateVTables() rewrites
+        //      ctx->vtable[9] from the one-shot thunk to VT[2][9] (0x158760), and when a
+        //      non-PSSetShader call (e.g. VSSetShader, like ReShade Present) triggers the flip first.
+        //    - SwapDeviceContextState across FL 11_0 / 10_1 / 9_3 (both MT=FALSE and MT=TRUE,
+        //      with priming calls) must all unwrap.
         //    - 20 created/destroyed CreateDeferredContext & CreateDeferredContext1 instances must all unwrap
         //    - A separate SINGLETHREADED device on the shared CDevice vtable must stay synchronous
-        ID3D11Multithread* mt = nullptr;
-        if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt) {
-            mt->SetMultithreadProtected(TRUE);
-            ctx->PSSetShader(shaders[2], nullptr, 0);
-            ID3D11PixelShader* mtBound = nullptr;
-            ctx->PSGetShader(&mtBound, nullptr, nullptr);
-            CHECK(mtBound != nullptr && mtBound != shaders[2]);
-            if (mtBound) mtBound->Release();
+        ID3D11PixelShader* ps93Proxy = nullptr;
+        CHECK(SUCCEEDED(dev->CreatePixelShader(ps93Dxbc.data(), ps93Dxbc.size(), nullptr, &ps93Proxy)) &&
+              ps93Proxy != nullptr);
 
-            mt->SetMultithreadProtected(FALSE);
+        ID3D11Multithread* mt = nullptr;
+        const bool hasMt =
+            SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt;
+        if (hasMt) {
+            // 4a. SetMultithreadProtected(TRUE): 1st call hits lazy thunk -> flips vtable[9] to VT[2][9],
+            //     2nd call hits VT[2][9] directly (exact Cookem / ReShade crash path in <= 1.0.2).
+            mt->SetMultithreadProtected(TRUE);
+            void* const pssMtThunk = (*reinterpret_cast<void***>(ctx))[9];
+            ctx->PSSetShader(shaders[2], nullptr, 0);
+            void* const pssMtResolved = (*reinterpret_cast<void***>(ctx))[9];
+            CHECK(pssMtResolved != pssMtThunk);  // Confirm test actually exercised d3d11 lazy vtable flip
+            ID3D11PixelShader* mtBound1 = nullptr;
+            ctx->PSGetShader(&mtBound1, nullptr, nullptr);
+            CHECK(mtBound1 != nullptr && mtBound1 != shaders[2]);
+            if (mtBound1) mtBound1->Release();
+
+            // 2nd call directly through resolved VT[2][9]:
             ctx->PSSetShader(shaders[3], nullptr, 0);
-            ID3D11PixelShader* nonMtBound = nullptr;
-            ctx->PSGetShader(&nonMtBound, nullptr, nullptr);
-            CHECK(nonMtBound != nullptr && nonMtBound != shaders[3]);
-            if (nonMtBound) nonMtBound->Release();
+            ID3D11PixelShader* mtBound2 = nullptr;
+            ctx->PSGetShader(&mtBound2, nullptr, nullptr);
+            CHECK(mtBound2 != nullptr && mtBound2 != shaders[3]);
+            if (mtBound2) mtBound2->Release();
+
+            // 4b. ReShade Present() sequence: enable MT=TRUE, issue a NON-PSSetShader call
+            //     (VSSetShader) to flip vtable[9] to VT[2][9] BEFORE the first PSSetShader call.
+            mt->SetMultithreadProtected(FALSE);
+            mt->SetMultithreadProtected(TRUE);
+            ctx->VSSetShader(nullptr, nullptr, 0);
+            CHECK((*reinterpret_cast<void***>(ctx))[9] == pssMtResolved);
+            ctx->PSSetShader(shaders[4], nullptr, 0);
+            ID3D11PixelShader* mtBound3 = nullptr;
+            ctx->PSGetShader(&mtBound3, nullptr, nullptr);
+            CHECK(mtBound3 != nullptr && mtBound3 != shaders[4]);
+            if (mtBound3) mtBound3->Release();
+
+            // 4c. SetMultithreadProtected(FALSE): both 1st (thunk) and 2nd (resolved) calls must unwrap.
+            mt->SetMultithreadProtected(FALSE);
+            ctx->PSSetShader(shaders[5], nullptr, 0);
+            ID3D11PixelShader* nonMtBound1 = nullptr;
+            ctx->PSGetShader(&nonMtBound1, nullptr, nullptr);
+            CHECK(nonMtBound1 != nullptr && nonMtBound1 != shaders[5]);
+            if (nonMtBound1) nonMtBound1->Release();
+
+            ctx->PSSetShader(shaders[6], nullptr, 0);
+            ID3D11PixelShader* nonMtBound2 = nullptr;
+            ctx->PSGetShader(&nonMtBound2, nullptr, nullptr);
+            CHECK(nonMtBound2 != nullptr && nonMtBound2 != shaders[6]);
+            if (nonMtBound2) nonMtBound2->Release();
             ctx->PSSetShader(nullptr, nullptr, 0);
-            mt->Release();
         }
 
         ID3D11Device1* dev1 = nullptr;
         if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&dev1))) && dev1) {
             ID3D11DeviceContext1* ctx1 = nullptr;
-            ID3DDeviceContextState* stateObj = nullptr;
-            ID3DDeviceContextState* prevState = nullptr;
-            D3D_FEATURE_LEVEL fl11 = D3D_FEATURE_LEVEL_11_0;
             if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) && ctx1) {
-                if (SUCCEEDED(dev1->CreateDeviceContextState(
-                        0, &fl11, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &stateObj)) && stateObj) {
-                    ctx1->SwapDeviceContextState(stateObj, &prevState);
-                    ctx->PSSetShader(shaders[4], nullptr, 0);
-                    ID3D11PixelShader* swapBound = nullptr;
-                    ctx->PSGetShader(&swapBound, nullptr, nullptr);
-                    CHECK(swapBound != nullptr && swapBound != shaders[4]);
-                    if (swapBound) swapBound->Release();
-                    ctx->PSSetShader(nullptr, nullptr, 0);
-                    if (prevState) {
-                        ctx1->SwapDeviceContextState(prevState, nullptr);
-                        prevState->Release();
+                constexpr D3D_FEATURE_LEVEL kSwapFls[3] = {
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                    D3D_FEATURE_LEVEL_9_3,
+                };
+                for (D3D_FEATURE_LEVEL swapFl : kSwapFls) {
+                    ID3DDeviceContextState* stateObj = nullptr;
+                    if (FAILED(dev1->CreateDeviceContextState(
+                            0, &swapFl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &stateObj)) ||
+                        !stateObj) {
+                        continue;
+                    }
+                    for (int mtMode = 0; mtMode <= (hasMt ? 1 : 0); ++mtMode) {
+                        if (hasMt) {
+                            mt->SetMultithreadProtected(mtMode != 0 ? TRUE : FALSE);
+                        }
+                        ID3DDeviceContextState* prevState = nullptr;
+                        ctx1->SwapDeviceContextState(stateObj, &prevState);
+                        // Prime context to resolve any lazy vtable transition, then bind ps_4_0_level_9_3 proxy.
+                        ctx->VSSetShader(nullptr, nullptr, 0);
+                        ctx->PSSetShader(ps93Proxy, nullptr, 0);
+                        ID3D11PixelShader* swapBound = nullptr;
+                        ctx->PSGetShader(&swapBound, nullptr, nullptr);
+                        CHECK(swapBound != nullptr && swapBound != ps93Proxy);
+                        if (swapBound) swapBound->Release();
+                        ctx->PSSetShader(nullptr, nullptr, 0);
+                        if (prevState) {
+                            ctx1->SwapDeviceContextState(prevState, nullptr);
+                            ctx->VSSetShader(nullptr, nullptr, 0);
+                            ctx->PSSetShader(shaders[4], nullptr, 0);
+                            ID3D11PixelShader* restBound = nullptr;
+                            ctx->PSGetShader(&restBound, nullptr, nullptr);
+                            CHECK(restBound != nullptr && restBound != shaders[4]);
+                            if (restBound) restBound->Release();
+                            ctx->PSSetShader(nullptr, nullptr, 0);
+                            prevState->Release();
+                        }
                     }
                     stateObj->Release();
+                }
+                if (hasMt) {
+                    mt->SetMultithreadProtected(FALSE);
                 }
                 ctx1->Release();
             }
@@ -505,6 +571,13 @@ namespace
                 }
             }
             dev1->Release();
+        }
+        if (hasMt) {
+            mt->Release();
+        }
+        if (ps93Proxy) {
+            ps93Proxy->Release();
+            ps93Proxy = nullptr;
         }
 
         // Separate SINGLETHREADED device shares CDevice vtable -> must NOT receive async proxies!
@@ -580,6 +653,35 @@ namespace
             CHECK(px[3] == 255);
             ctx->Unmap(stageTex, 0);
         }
+        // 5b. Real WARP GPU draw while SetMultithreadProtected(TRUE) is active AND primed (VT[2][9]):
+        {
+            ID3D11Multithread* mtDraw = nullptr;
+            if (SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mtDraw))) && mtDraw) {
+                mtDraw->SetMultithreadProtected(TRUE);
+                ctx->ClearRenderTargetView(rtv, clearColor);  // Primes lazy vtable -> VT[2][9]
+                ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                ctx->RSSetViewports(1, &vp);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->IASetInputLayout(nullptr);
+                ctx->VSSetShader(vs, nullptr, 0);
+                ctx->PSSetShader(shaders[0], nullptr, 0);     // Directly enters resolved VT[2][9]
+                ctx->Draw(3, 0);
+                ctx->CopyResource(stageTex, rtTex);
+
+                D3D11_MAPPED_SUBRESOURCE mappedMt{};
+                CHECK(SUCCEEDED(ctx->Map(stageTex, 0, D3D11_MAP_READ, 0, &mappedMt)));
+                if (mappedMt.pData) {
+                    const auto* px = static_cast<const std::uint8_t*>(mappedMt.pData);
+                    CHECK(px[0] == 255);
+                    CHECK(px[1] >= 63 && px[1] <= 65);
+                    CHECK(px[2] >= 127 && px[2] <= 129);
+                    CHECK(px[3] == 255);
+                    ctx->Unmap(stageTex, 0);
+                }
+                mtDraw->SetMultithreadProtected(FALSE);
+                mtDraw->Release();
+            }
+        }
         ctx->PSSetShader(nullptr, nullptr, 0);
         ctx->VSSetShader(nullptr, nullptr, 0);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
@@ -591,8 +693,8 @@ namespace
         // 6. Drain and stop workers (simulates kDataLoaded)
         asyncshader::async_ps::DrainAndStopForTesting();
         const auto statsAfterDrain = asyncshader::async_ps::GetStats();
-        CHECK(statsAfterDrain.queued == kCount);
-        CHECK(statsAfterDrain.compiled == kCount);
+        CHECK(statsAfterDrain.queued == kCount + 1);
+        CHECK(statsAfterDrain.compiled == kCount + 1);
         CHECK(statsAfterDrain.failed == 0);
         CHECK(statsAfterDrain.syncFallback >= 1);
 
@@ -601,7 +703,7 @@ namespace
         CHECK(SUCCEEDED(dev->CreatePixelShader(psDxbcList[0].data(), psDxbcList[0].size(), nullptr, &postDrainPs)));
         CHECK(postDrainPs != nullptr);
         const auto statsPost = asyncshader::async_ps::GetStats();
-        CHECK(statsPost.queued == kCount);
+        CHECK(statsPost.queued == kCount + 1);
         CHECK(statsPost.syncFallback == statsAfterDrain.syncFallback + 1);
         if (postDrainPs) postDrainPs->Release();
 
@@ -770,7 +872,12 @@ int main()
         psList.push_back(std::move(bc));
     }
 
-    if (psList.empty() || vsDxbc.empty()) {
+    std::vector<std::uint8_t> ps93Dxbc;
+    CHECK(CompileHlsl(
+        "float4 main() : SV_TARGET { return float4(0.25, 0.75, 0.5, 1.0); }",
+        "main", "ps_4_0_level_9_3", ps93Dxbc));
+
+    if (psList.empty() || vsDxbc.empty() || ps93Dxbc.empty()) {
         std::fprintf(stderr, "Failed to compile HLSL test shaders\n");
         return 1;
     }
@@ -785,10 +892,51 @@ int main()
         nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
     CHECK(SUCCEEDED(hr) && dev != nullptr && ctx != nullptr);
     if (SUCCEEDED(hr) && dev && ctx) {
-        TestWarpAsyncPipeline(dev, ctx, vsDxbc, psList);
+        TestWarpAsyncPipeline(dev, ctx, vsDxbc, psList, ps93Dxbc);
         TestProxyUnwrapping(dev, ctx, psList[0]);
         ctx->Release();
         dev->Release();
+    }
+
+    // Also verify FL 10_1 deferred context (VT[10]) unwraps cleanly
+    {
+        ID3D11Device* dev10 = nullptr;
+        ID3D11DeviceContext* ctx10 = nullptr;
+        D3D_FEATURE_LEVEL fl10 = D3D_FEATURE_LEVEL_10_1;
+        const HRESULT hr10 = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &fl10, 1, D3D11_SDK_VERSION, &dev10, nullptr, &ctx10);
+        CHECK(SUCCEEDED(hr10) && dev10 != nullptr && ctx10 != nullptr);
+        if (SUCCEEDED(hr10) && dev10 && ctx10) {
+            asyncshader::async_ps::ResetStatsForTesting();
+            asyncshader::async_ps::Config cfg10{};
+            cfg10.enabled = true;
+            cfg10.workerThreads = 2;
+            CHECK(asyncshader::async_ps::AttachDeviceForTesting(dev10, ctx10, cfg10, true));
+
+            ID3D11PixelShader* ps10 = nullptr;
+            CHECK(SUCCEEDED(dev10->CreatePixelShader(ps93Dxbc.data(), ps93Dxbc.size(), nullptr, &ps10)) &&
+                  ps10 != nullptr);
+
+            ID3D11DeviceContext* def10 = nullptr;
+            CHECK(SUCCEEDED(dev10->CreateDeferredContext(0, &def10)) && def10 != nullptr);
+            if (def10 && ps10) {
+                def10->PSSetShader(ps10, nullptr, 0);
+                ID3D11PixelShader* def10Bound = nullptr;
+                def10->PSGetShader(&def10Bound, nullptr, nullptr);
+                CHECK(def10Bound != nullptr && def10Bound != ps10);
+                if (def10Bound) def10Bound->Release();
+                def10->PSSetShader(nullptr, nullptr, 0);
+                def10->Release();
+            }
+
+            asyncshader::async_ps::DrainAndStopForTesting();
+            if (ps10) ps10->Release();
+            ctx10->ClearState();
+            ctx10->Flush();
+            asyncshader::async_ps::UnhookVtablesForTesting();
+            ctx10->Release();
+            dev10->Release();
+        }
     }
 
     if (g_failures == 0) {

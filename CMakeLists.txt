@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(AsyncShaderStartup VERSION 1.0.2 LANGUAGES CXX)
+project(AsyncShaderStartup VERSION 1.0.3 LANGUAGES CXX)
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "AsyncShaderStartup requires 64-bit x86-64 (AMD64) builds.")

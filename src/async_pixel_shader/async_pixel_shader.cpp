@@ -35,7 +35,9 @@ namespace asyncshader::async_ps
 
         constexpr int kMaxDevVtableSlots = 16;
         constexpr int kMaxApprovedDevices = 16;
-        constexpr int kMaxPssCodeSlots = 16;
+        constexpr int kMaxPssCodeSlots = 32;
+        static_assert(kMaxPssCodeSlots * detour::kTrampolineSlotBytes <= 4096,
+                      "PSSetShader trampoline slots must fit in a single 4 KiB page");
         constexpr std::size_t kMaxBytecodeSize = 16u << 20;
 
         // Minimal compiled ps_4_0 DXBC (`float4 main() : SV_TARGET { return float4(0,0,0,1); }`).
@@ -498,6 +500,10 @@ namespace asyncshader::async_ps
             &hk_PSSetShader_Slot<4>,  &hk_PSSetShader_Slot<5>,  &hk_PSSetShader_Slot<6>,  &hk_PSSetShader_Slot<7>,
             &hk_PSSetShader_Slot<8>,  &hk_PSSetShader_Slot<9>,  &hk_PSSetShader_Slot<10>, &hk_PSSetShader_Slot<11>,
             &hk_PSSetShader_Slot<12>, &hk_PSSetShader_Slot<13>, &hk_PSSetShader_Slot<14>, &hk_PSSetShader_Slot<15>,
+            &hk_PSSetShader_Slot<16>, &hk_PSSetShader_Slot<17>, &hk_PSSetShader_Slot<18>, &hk_PSSetShader_Slot<19>,
+            &hk_PSSetShader_Slot<20>, &hk_PSSetShader_Slot<21>, &hk_PSSetShader_Slot<22>, &hk_PSSetShader_Slot<23>,
+            &hk_PSSetShader_Slot<24>, &hk_PSSetShader_Slot<25>, &hk_PSSetShader_Slot<26>, &hk_PSSetShader_Slot<27>,
+            &hk_PSSetShader_Slot<28>, &hk_PSSetShader_Slot<29>, &hk_PSSetShader_Slot<30>, &hk_PSSetShader_Slot<31>,
         };
 
         // Must be called under g_vtLock.
@@ -540,11 +546,12 @@ namespace asyncshader::async_ps
             return true;
         }
 
-        // Creates a short-lived System32 D3D11 WARP (or NULL) device to discover the static System32
+        // Creates short-lived System32 D3D11 WARP (or NULL) devices to discover the static System32
         // CDevice vtable and inline-detour every System32 PSSetShader implementation (default,
-        // multithread-protected, non-MT/swapped, deferred 0/1/3) BEFORE any shader proxy is issued.
-        // Using D3D_DRIVER_TYPE_WARP first bypasses ReShade's dxgi.dll device wrapping cleanly
-        // (ReShade explicitly skips wrapping WARP/REFERENCE devices).
+        // multithread-protected lazy thunks AND post-call resolved s_pVTables entries, swapped
+        // DeviceContextStates, and deferred contexts across FL 11_0 / 10_1 / 9_3) BEFORE any
+        // shader proxy is issued. Using D3D_DRIVER_TYPE_WARP first bypasses ReShade's dxgi.dll
+        // device wrapping cleanly (ReShade explicitly skips wrapping WARP/REFERENCE devices).
         bool ProbeAndDetourAllSystemPssTargetsLocked()
         {
             if (g_pssProbed && g_sysCDeviceVt.load(std::memory_order_acquire) != nullptr) {
@@ -558,42 +565,6 @@ namespace asyncshader::async_ps
             }
             if (!createFn) return false;
 
-            ID3D11Device* tmpDev = nullptr;
-            ID3D11DeviceContext* tmpCtx = nullptr;
-            D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
-            constexpr D3D_DRIVER_TYPE kProbeDrivers[2] = { D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_NULL };
-
-            for (D3D_DRIVER_TYPE drv : kProbeDrivers) {
-                ID3D11Device* candDev = nullptr;
-                ID3D11DeviceContext* candCtx = nullptr;
-                const HRESULT hr = createFn(
-                    nullptr, drv, nullptr, 0, &fl, 1, D3D11_SDK_VERSION,
-                    &candDev, nullptr, &candCtx);
-                if (FAILED(hr) || !candDev || !candCtx) {
-                    if (candCtx) candCtx->Release();
-                    if (candDev) candDev->Release();
-                    continue;
-                }
-                void** dvt = *reinterpret_cast<void***>(candDev);
-                void** cvt = *reinterpret_cast<void***>(candCtx);
-                if (IsSystem32DeviceVtable(dvt) && pe::ModuleFromAddress(cvt[9]) == g_sysD3d11Mod) {
-                    tmpDev = candDev;
-                    tmpCtx = candCtx;
-                    g_sysCDeviceVt.store(dvt, std::memory_order_release);
-                    break;
-                }
-                Log("[AsyncPixelShader] probe driver %d returned wrapped device (dev=%s, ctx=%s); trying fallback",
-                    static_cast<int>(drv),
-                    pe::DescribeAddressModule(dvt[15]).c_str(),
-                    pe::DescribeAddressModule(cvt[9]).c_str());
-                candCtx->Release();
-                candDev->Release();
-            }
-
-            if (!tmpDev || !tmpCtx) {
-                return false;
-            }
-
             bool allOk = true;
             auto detourCtx = [&](ID3D11DeviceContext* c, const char* label) {
                 if (!c) return;
@@ -603,62 +574,154 @@ namespace asyncshader::async_ps
                 }
             };
 
-            detourCtx(tmpCtx, "imm_default");
+            // System32 d3d11.dll defers CContext inline-vtable updates (e.g. SetMultithreadProtected
+            // installs a one-shot lazy thunk into vtable[9] and only writes the steady-state
+            // s_pVTables[idx][9] entry on the first subsequent context method call). Detour the
+            // immediate slot, invoke a no-op PSSetShader(nullptr, nullptr, 0) to trigger
+            // CContext::UpdateVTables(), and detour the resolved steady-state slot too.
+            auto detourAndPrimeCtx = [&](ID3D11DeviceContext* c, const char* initialLabel, const char* resolvedLabel) {
+                if (!c) return;
+                detourCtx(c, initialLabel);
+                c->PSSetShader(nullptr, nullptr, 0);
+                detourCtx(c, resolvedLabel);
+            };
 
-            ID3D11Multithread* mt = nullptr;
-            if (SUCCEEDED(tmpCtx->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt) {
-                mt->SetMultithreadProtected(TRUE);
-                detourCtx(tmpCtx, "imm_mt_true");
-                mt->SetMultithreadProtected(FALSE);
-                detourCtx(tmpCtx, "imm_mt_false");
-                mt->Release();
-            }
+            auto probeFeatureLevel = [&](D3D_FEATURE_LEVEL fl, const char* flTag, bool required) -> bool {
+                ID3D11Device* tmpDev = nullptr;
+                ID3D11DeviceContext* tmpCtx = nullptr;
+                constexpr D3D_DRIVER_TYPE kProbeDrivers[2] = { D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_NULL };
+                const int driverCount = required ? 2 : 1;
 
-            ID3D11DeviceContext* def0 = nullptr;
-            if (SUCCEEDED(tmpDev->CreateDeferredContext(0, &def0)) && def0) {
-                detourCtx(def0, "deferred0");
-                def0->Release();
-            }
-
-            ID3D11Device1* dev1 = nullptr;
-            if (SUCCEEDED(tmpDev->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&dev1))) && dev1) {
-                ID3D11DeviceContext1* def1 = nullptr;
-                if (SUCCEEDED(dev1->CreateDeferredContext1(0, &def1)) && def1) {
-                    detourCtx(def1, "deferred1");
-                    def1->Release();
-                }
-                ID3D11DeviceContext1* ctx1 = nullptr;
-                ID3DDeviceContextState* stateObj = nullptr;
-                ID3DDeviceContextState* prevState = nullptr;
-                if (SUCCEEDED(tmpCtx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) && ctx1) {
-                    if (SUCCEEDED(dev1->CreateDeviceContextState(
-                            0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &stateObj)) && stateObj) {
-                        ctx1->SwapDeviceContextState(stateObj, &prevState);
-                        detourCtx(tmpCtx, "imm_swapped");
-                        if (prevState) {
-                            ctx1->SwapDeviceContextState(prevState, nullptr);
-                            detourCtx(tmpCtx, "imm_restored");
-                            prevState->Release();
-                        }
-                        stateObj->Release();
+                for (int i = 0; i < driverCount; ++i) {
+                    const D3D_DRIVER_TYPE drv = kProbeDrivers[i];
+                    ID3D11Device* candDev = nullptr;
+                    ID3D11DeviceContext* candCtx = nullptr;
+                    const HRESULT hr = createFn(
+                        nullptr, drv, nullptr, 0, &fl, 1, D3D11_SDK_VERSION,
+                        &candDev, nullptr, &candCtx);
+                    if (FAILED(hr) || !candDev || !candCtx) {
+                        if (candCtx) candCtx->Release();
+                        if (candDev) candDev->Release();
+                        continue;
                     }
-                    ctx1->Release();
+                    void** dvt = *reinterpret_cast<void***>(candDev);
+                    void** cvt = *reinterpret_cast<void***>(candCtx);
+                    if (IsSystem32DeviceVtable(dvt) && pe::ModuleFromAddress(cvt[9]) == g_sysD3d11Mod) {
+                        tmpDev = candDev;
+                        tmpCtx = candCtx;
+                        if (g_sysCDeviceVt.load(std::memory_order_acquire) == nullptr) {
+                            g_sysCDeviceVt.store(dvt, std::memory_order_release);
+                        }
+                        break;
+                    }
+                    if (required) {
+                        Log("[AsyncPixelShader] probe driver %d (%s) returned wrapped device (dev=%s, ctx=%s); trying fallback",
+                            static_cast<int>(drv), flTag,
+                            pe::DescribeAddressModule(dvt[15]).c_str(),
+                            pe::DescribeAddressModule(cvt[9]).c_str());
+                    }
+                    candCtx->Release();
+                    candDev->Release();
                 }
-                dev1->Release();
-            }
 
-            ID3D11Device3* dev3 = nullptr;
-            if (SUCCEEDED(tmpDev->QueryInterface(__uuidof(ID3D11Device3), reinterpret_cast<void**>(&dev3))) && dev3) {
-                ID3D11DeviceContext3* def3 = nullptr;
-                if (SUCCEEDED(dev3->CreateDeferredContext3(0, &def3)) && def3) {
-                    detourCtx(def3, "deferred3");
-                    def3->Release();
+                if (!tmpDev || !tmpCtx) {
+                    return !required;
                 }
-                dev3->Release();
-            }
 
-            tmpCtx->Release();
-            tmpDev->Release();
+                auto makeLabel = [&](const char* suffix) {
+                    return std::string(flTag) + "_" + suffix;
+                };
+
+                detourAndPrimeCtx(tmpCtx, makeLabel("imm_default").c_str(), makeLabel("imm_default_primed").c_str());
+
+                ID3D11Multithread* mt = nullptr;
+                const bool hasMt =
+                    SUCCEEDED(tmpCtx->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&mt))) && mt;
+
+                if (hasMt) {
+                    mt->SetMultithreadProtected(TRUE);
+                    detourAndPrimeCtx(tmpCtx, makeLabel("imm_mt_true_thunk").c_str(), makeLabel("imm_mt_true").c_str());
+                    mt->SetMultithreadProtected(FALSE);
+                    detourAndPrimeCtx(tmpCtx, makeLabel("imm_mt_false_thunk").c_str(), makeLabel("imm_mt_false").c_str());
+                }
+
+                ID3D11DeviceContext* def0 = nullptr;
+                if (SUCCEEDED(tmpDev->CreateDeferredContext(0, &def0)) && def0) {
+                    detourAndPrimeCtx(def0, makeLabel("deferred0").c_str(), makeLabel("deferred0_primed").c_str());
+                    def0->Release();
+                }
+
+                if (required) {
+                    ID3D11Device1* dev1 = nullptr;
+                    if (SUCCEEDED(tmpDev->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&dev1))) && dev1) {
+                        ID3D11DeviceContext1* def1 = nullptr;
+                        if (SUCCEEDED(dev1->CreateDeferredContext1(0, &def1)) && def1) {
+                            detourAndPrimeCtx(def1, makeLabel("deferred1").c_str(), makeLabel("deferred1_primed").c_str());
+                            def1->Release();
+                        }
+                        ID3D11DeviceContext1* ctx1 = nullptr;
+                        if (SUCCEEDED(tmpCtx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1))) && ctx1) {
+                            constexpr D3D_FEATURE_LEVEL kSwapFls[3] = {
+                                D3D_FEATURE_LEVEL_11_0,
+                                D3D_FEATURE_LEVEL_10_1,
+                                D3D_FEATURE_LEVEL_9_3,
+                            };
+                            constexpr const char* kSwapTags[3] = { "swap11", "swap10", "swap9" };
+                            for (int si = 0; si < 3; ++si) {
+                                D3D_FEATURE_LEVEL sfl = kSwapFls[si];
+                                ID3DDeviceContextState* stateObj = nullptr;
+                                if (FAILED(dev1->CreateDeviceContextState(
+                                        0, &sfl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), nullptr, &stateObj)) ||
+                                    !stateObj) {
+                                    continue;
+                                }
+                                for (int mtMode = 0; mtMode <= (hasMt ? 1 : 0); ++mtMode) {
+                                    if (hasMt) {
+                                        mt->SetMultithreadProtected(mtMode != 0 ? TRUE : FALSE);
+                                    }
+                                    ID3DDeviceContextState* prevState = nullptr;
+                                    ctx1->SwapDeviceContextState(stateObj, &prevState);
+                                    const std::string tag = std::string(kSwapTags[si]) + (mtMode ? "_mt1" : "_mt0");
+                                    detourAndPrimeCtx(tmpCtx, (tag + "_thunk").c_str(), tag.c_str());
+                                    if (prevState) {
+                                        ctx1->SwapDeviceContextState(prevState, nullptr);
+                                        detourAndPrimeCtx(
+                                            tmpCtx, (tag + "_restore_thunk").c_str(), (tag + "_restore").c_str());
+                                        prevState->Release();
+                                    }
+                                }
+                                stateObj->Release();
+                            }
+                            if (hasMt) {
+                                mt->SetMultithreadProtected(FALSE);
+                            }
+                            ctx1->Release();
+                        }
+                        dev1->Release();
+                    }
+
+                    ID3D11Device3* dev3 = nullptr;
+                    if (SUCCEEDED(tmpDev->QueryInterface(__uuidof(ID3D11Device3), reinterpret_cast<void**>(&dev3))) && dev3) {
+                        ID3D11DeviceContext3* def3 = nullptr;
+                        if (SUCCEEDED(dev3->CreateDeferredContext3(0, &def3)) && def3) {
+                            detourAndPrimeCtx(def3, makeLabel("deferred3").c_str(), makeLabel("deferred3_primed").c_str());
+                            def3->Release();
+                        }
+                        dev3->Release();
+                    }
+                }
+
+                if (mt) mt->Release();
+                tmpCtx->Release();
+                tmpDev->Release();
+                return true;
+            };
+
+            if (!probeFeatureLevel(D3D_FEATURE_LEVEL_11_0, "fl11", true)) {
+                return false;
+            }
+            probeFeatureLevel(D3D_FEATURE_LEVEL_10_1, "fl10", false);
+            probeFeatureLevel(D3D_FEATURE_LEVEL_9_3, "fl9", false);
 
             if (allOk && g_pssSlotCount.load(std::memory_order_acquire) > 0) {
                 g_pssProbed = true;
